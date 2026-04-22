@@ -5,8 +5,67 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:local="clr-namespace:SzMVC"
         mc:Ignorable="d"
-        Title="MainWindow" Height="450" Width="800">
-    <Grid>
+        Title="SzMVC"
+        Height="450"
+        Width="800">
 
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Main content area -->
+        <Border Grid.Row="0"
+                Margin="20"
+                BorderBrush="Black"
+                BorderThickness="1">
+            <TextBlock Text="Main Content Area"
+                       HorizontalAlignment="Center"
+                       VerticalAlignment="Center"
+                       FontSize="24"/>
+        </Border>
+
+        <!-- Timeline row -->
+        <Grid Grid.Row="1" Margin="20,0,20,10">
+            <Slider x:Name="TimelineSlider"
+                    Height="30"
+                    Minimum="0"
+                    Maximum="100"
+                    Value="0"/>
+        </Grid>
+
+        <!-- Playback controls row -->
+        <Grid Grid.Row="2" Margin="20,0,20,20">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <Button x:Name="SkipBackwardButton"
+                    Grid.Column="1"
+                    Content="Skip Backward"
+                    Cursor="Hand"
+                    Padding="10,5"
+                    Margin="5,0"/>
+
+            <Button x:Name="PausePlayButton"
+                    Grid.Column="2"
+                    Content="Pause/Play"
+                    Cursor="Hand"
+                    Padding="10,5"
+                    Margin="5,0"/>
+
+            <Button x:Name="SkipForwardButton"
+                    Grid.Column="3"
+                    Content="Skip Forward"
+                    Cursor="Hand"
+                    Padding="10,5"
+                    Margin="5,0"/>
+        </Grid>
     </Grid>
 </Window>
