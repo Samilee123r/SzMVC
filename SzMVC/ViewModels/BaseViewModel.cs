@@ -3,9 +3,6 @@ using System.Runtime.CompilerServices;
 
 namespace SzMVC.ViewModels
 {
-    /// <summary>
-    /// Base ViewModel class providing INotifyPropertyChanged support
-    /// </summary>
     public abstract class BaseViewModel : INotifyPropertyChanged
     {
         public event PropertyChangedEventHandler? PropertyChanged;

@@ -1,9 +1,9 @@
 ﻿<Application x:Class="SzMVC.App"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-             xmlns:local="clr-namespace:SzMVC"
-             xmlns:views="clr-namespace:SzMVC.Views"
+             xmlns:converters="clr-namespace:SzMVC.Converters"
              StartupUri="MainWindow.xaml">
     <Application.Resources>
+        <converters:PlayPauseConverter x:Key="PlayPauseConverter" />
     </Application.Resources>
 </Application>

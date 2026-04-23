@@ -1,14 +1,10 @@
 ﻿<Window x:Class="SzMVC.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
-        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-        xmlns:local="clr-namespace:SzMVC"
-        mc:Ignorable="d"
+        xmlns:views="clr-namespace:SzMVC.Views"
         Title="SzMVC"
-        Height="450"
-        Width="800">
-
+        Height="700"
+        Width="1100">
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="*" />
@@ -16,27 +12,27 @@
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <!-- Main content area -->
-        <Border Grid.Row="0"
-                Margin="20"
-                BorderBrush="Black"
-                BorderThickness="1">
-            <TextBlock Text="Main Content Area"
-                       HorizontalAlignment="Center"
-                       VerticalAlignment="Center"
-                       FontSize="24"/>
+        <!-- EEG Plot — all properties bound to ViewModel -->
+        <Border Grid.Row="0" Margin="20" BorderBrush="Black" BorderThickness="1" Background="White">
+            <views:EEGPlot
+                ChannelData="{Binding ChannelData}"
+                ChannelLabels="{Binding ChannelLabels}"
+                SampleRate="{Binding SampleRate}"
+                StartSecond="{Binding StartSecond}"
+                WindowSeconds="{Binding WindowSecondsValue}" />
         </Border>
 
-        <!-- Timeline row -->
+        <!-- Timeline slider — two-way bound so dragging updates ViewModel -->
         <Grid Grid.Row="1" Margin="20,0,20,10">
-            <Slider x:Name="TimelineSlider"
-                    Height="30"
+            <Slider Height="30"
                     Minimum="0"
-                    Maximum="100"
-                    Value="0"/>
+                    Maximum="{Binding SliderMaximum}"
+                    Value="{Binding SliderValue, Mode=TwoWay}"
+                    TickFrequency="1"
+                    IsSnapToTickEnabled="True" />
         </Grid>
 
-        <!-- Playback controls row -->
+        <!-- Playback controls — all use Commands -->
         <Grid Grid.Row="2" Margin="20,0,20,20">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
@@ -46,26 +42,20 @@
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
 
-            <Button x:Name="SkipBackwardButton"
-                    Grid.Column="1"
-                    Content="Skip Backward"
-                    Cursor="Hand"
-                    Padding="10,5"
-                    Margin="5,0"/>
+            <Button Grid.Column="1"
+                    Content="⏮  Skip Back"
+                    Command="{Binding SkipBackwardCommand}"
+                    Cursor="Hand" Padding="10,5" Margin="5,0" />
 
-            <Button x:Name="PausePlayButton"
-                    Grid.Column="2"
-                    Content="Pause/Play"
-                    Cursor="Hand"
-                    Padding="10,5"
-                    Margin="5,0"/>
+            <Button Grid.Column="2"
+                    Content="{Binding IsPlaying, Converter={StaticResource PlayPauseConverter}}"
+                    Command="{Binding TogglePlaybackCommand}"
+                    Cursor="Hand" Padding="10,5" Margin="5,0" />
 
-            <Button x:Name="SkipForwardButton"
-                    Grid.Column="3"
-                    Content="Skip Forward"
-                    Cursor="Hand"
-                    Padding="10,5"
-                    Margin="5,0"/>
+            <Button Grid.Column="3"
+                    Content="Skip Forward  ⏭"
+                    Command="{Binding SkipForwardCommand}"
+                    Cursor="Hand" Padding="10,5" Margin="5,0" />
         </Grid>
     </Grid>
 </Window>
