@@ -26,6 +26,8 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using SzMVC.ViewModels;
+using System.Collections.Generic;
+using System.Windows.Threading;
 
 namespace SzMVC.Views
 {
@@ -45,6 +47,13 @@ namespace SzMVC.Views
         /// below centre), leaving a small margin between adjacent channel rows.
         /// </summary>
         private const double AmplitudeScale = 0.45;
+
+        /// <summary>
+        /// True while a redraw is queued on the dispatcher but has not yet run.
+        /// Prevents the five sequential DP changes from RenderAtSecond from each
+        /// firing a full canvas rebuild — only the last-queued pass actually runs.
+        /// </summary>
+        private bool _redrawPending;
 
         // ── Dependency properties ─────────────────────────────────────────────
 
@@ -191,7 +200,7 @@ namespace SzMVC.Views
         public EEGPlot()
         {
             InitializeComponent();
-            PlotCanvas.SizeChanged += (_, __) => Redraw();
+            PlotCanvas.SizeChanged += (_, __) => ScheduleRedraw();
             PlotCanvas.MouseLeftButtonDown += OnPlotMouseLeftButtonDown;
         }
 
@@ -236,11 +245,29 @@ namespace SzMVC.Views
         }
 
         /// <summary>
+        /// Queues a single redraw on the WPF render-priority dispatcher pass.
+        /// If called multiple times before the dispatcher runs (e.g. five DP
+        /// changes fired in one synchronous call to RenderAtSecond), only one
+        /// Redraw() executes.
+        /// </summary>
+        private void ScheduleRedraw()
+        {
+            if (_redrawPending) return;
+            _redrawPending = true;
+            Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
+            {
+                _redrawPending = false;
+                Redraw();
+            }));
+        }
+
+        /// <summary>
         /// Called by WPF whenever any registered DependencyProperty value changes.
-        /// Casts the sender to EEGPlot and triggers a full canvas redraw.
+        /// Routes through ScheduleRedraw so that rapid successive DP changes
+        /// (e.g. from RenderAtSecond) are coalesced into a single canvas rebuild.
         /// </summary>
         private static void OnPlotDataChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
-            => ((EEGPlot)d).Redraw();
+            => ((EEGPlot)d).ScheduleRedraw();
 
         /// <summary>
         /// Clears and redraws the entire canvas.
@@ -300,7 +327,7 @@ namespace SzMVC.Views
         }
 
         /// <summary>
-        /// Builds and adds a Polyline for one channel's samples.
+        /// Builds and adds a frozen StreamGeometry path for one channel's samples.
         ///
         /// Normalisation: each channel is normalised independently using its own
         /// min and max, so every trace fills its row regardless of absolute
@@ -310,8 +337,12 @@ namespace SzMVC.Views
         /// Flat channels (all samples identical) are drawn as a horizontal line
         /// through the row centre to avoid division by zero.
         ///
-        /// Single-pass min/max: the array is scanned once to find both min and
-        /// max. Using LINQ Min() and Max() would scan the array twice.
+        /// Single-pass min/max: the array is scanned once to find both min and max.
+        /// Using LINQ Min() and Max() would scan the array twice.
+        ///
+        /// StreamGeometry + Freeze: faster than Polyline/PointCollection because
+        /// WPF skips re-tessellation on frozen geometries and bypasses hit-testing
+        /// overhead from the PointCollection change-notification system.
         /// </summary>
         private void DrawChannelTrace(int[] samples, double rowCenter, double rowHeight, double plotWidth)
         {
@@ -329,24 +360,33 @@ namespace SzMVC.Views
             bool flat = range == 0;
             double xStep = plotWidth / Math.Max(1, samples.Length - 1);
 
-            PointCollection points = new PointCollection(samples.Length);
+            // First point starts the figure; all remaining points go into PolyLineTo.
+            double firstNormalised = flat ? 0.0 : (samples[0] - min) / (double)range - 0.5;
+            Point firstPoint = new Point(
+                LabelColumnWidth,
+                rowCenter - firstNormalised * rowHeight * AmplitudeScale);
 
-            for (int i = 0; i < samples.Length; i++)
+            List<Point> rest = new List<Point>(samples.Length - 1);
+            for (int i = 1; i < samples.Length; i++)
             {
-                double x = LabelColumnWidth + i * xStep;
-
-                // Normalise to [-0.5, +0.5] so the waveform is centred on the row.
-                // Y is inverted because canvas Y increases downward.
                 double normalised = flat ? 0.0 : (samples[i] - min) / (double)range - 0.5;
-                double y = rowCenter - normalised * rowHeight * AmplitudeScale;
-
-                points.Add(new Point(x, y));
+                rest.Add(new Point(
+                    LabelColumnWidth + i * xStep,
+                    rowCenter - normalised * rowHeight * AmplitudeScale));
             }
 
-            PlotCanvas.Children.Add(new Polyline
+            StreamGeometry geom = new StreamGeometry();
+            using (StreamGeometryContext ctx = geom.Open())
             {
-                Points = points,
-                Stroke = Brushes.DarkBlue,
+                ctx.BeginFigure(firstPoint, isFilled: false, isClosed: false);
+                ctx.PolyLineTo(rest, isStroked: true, isSmoothJoin: false);
+            }
+            geom.Freeze(); // Marks geometry as immutable — enables WPF's fast render path.
+
+            PlotCanvas.Children.Add(new Path
+            {
+                Data = geom,
+                Stroke = Brushes.DarkBlue, // Already a frozen static brush.
                 StrokeThickness = 0.8
             });
         }

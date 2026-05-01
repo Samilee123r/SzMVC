@@ -39,11 +39,9 @@ namespace SzMVC.ViewModels
         /// </summary>
         private SeizureCapturePoint? _pendingCaptureStart;
 
-        /// <summary>
-        /// Number of seconds shown in one display window.
-        /// Skip buttons advance or retreat by this amount.
-        /// </summary>
-        private const int WindowSeconds = 60;
+        private bool _isSaving;
+
+        private int _screenChangeDelaySeconds = 2;
 
         private readonly List<SavedSeizureSelection> _savedSelections = new();
 
@@ -144,7 +142,8 @@ namespace SzMVC.ViewModels
             private set => SetProperty(ref _startSecond, value);
         }
 
-        private int _windowSeconds;
+        private int _windowSecondsValue;
+        private int _windowSecondsSetting = 60;
         /// <summary>
         /// Number of seconds actually loaded and displayed in this render pass.
         /// Usually equals WindowSeconds (60), but may be shorter near the end
@@ -152,8 +151,8 @@ namespace SzMVC.ViewModels
         /// </summary>
         public int WindowSecondsValue
         {
-            get => _windowSeconds;
-            private set => SetProperty(ref _windowSeconds, value);
+            get => _windowSecondsValue;
+            private set => SetProperty(ref _windowSecondsValue, value);
         }
 
         private string _captureStatus = "Click a channel to mark seizure start.";
@@ -200,6 +199,39 @@ namespace SzMVC.ViewModels
             private set => SetProperty(ref _selectionChannelIndex, value);
         }
 
+        public int ScreenChangeDelaySeconds
+        {
+            get => _screenChangeDelaySeconds;
+            set
+            {
+                if(SetProperty(ref _screenChangeDelaySeconds, Math.Max(1, value)))
+                {
+                    _playback.SetScreenChangeDelay(_screenChangeDelaySeconds);
+                }
+            }
+        }
+
+        public int WindowSecondsSetting
+        {
+            get => _windowSecondsSetting;
+            set
+            {
+                int newValue = Math.Max(1, value);
+
+                if (SetProperty(ref _windowSecondsSetting, newValue))
+                {
+                    _playback.StepSeconds = Math.Max(1, WindowSecondsSetting / 2);
+
+                    SliderMaximum = Math.Max(0, _acqReader.durationSeconds - WindowSecondsSetting);
+
+                    if (SliderValue > SliderMaximum)
+                        SliderValue = SliderMaximum;
+                    else
+                        RenderAtSecond(SliderValue);
+                }
+            }
+        }
+
         /// <summary>Moves the window back by one WindowSeconds step.</summary>
         public ICommand SkipBackwardCommand { get; }
 
@@ -228,6 +260,8 @@ namespace SzMVC.ViewModels
         {
             _acqReader = acqReader ?? throw new ArgumentNullException(nameof(acqReader));
             _playback = playback ?? throw new ArgumentNullException(nameof(playback));
+            _playback.SetScreenChangeDelay(ScreenChangeDelaySeconds);
+            _playback.StepSeconds = WindowSecondsSetting / 2;
 
             // Service depends on _acqReader — initialise before commands.
             _seizureCaptureService = new SeizureCaptureService(_acqReader);
@@ -236,7 +270,7 @@ namespace SzMVC.ViewModels
             SkipBackwardCommand = new RelayCommand(SkipBackward);
             SkipForwardCommand = new RelayCommand(SkipForward);
             TogglePlaybackCommand = new RelayCommand(TogglePlayback);
-            CapturePointCommand = new RelayCommand<SeizureCapturePoint>(CapturePoint);
+            CapturePointCommand = new RelayCommand<SeizureCapturePoint>(CapturePoint, _ => !IsPlaying && !_isSaving);
 
             // Subscribe to the shared playback clock.
             // Update _sliderValue directly (bypassing the setter's Seek call)
@@ -263,7 +297,7 @@ namespace SzMVC.ViewModels
             // The slider maximum is the last valid start position, not the
             // full duration: if the recording is 600 s and the window is 60 s,
             // the maximum is 540 so the last window is always a full 60 s.
-            SliderMaximum = Math.Max(0, _acqReader.durationSeconds - WindowSeconds);
+            SliderMaximum = Math.Max(0, _acqReader.durationSeconds - WindowSecondsSetting);
             SliderValue = 0;
 
             RenderAtSecond(0);
@@ -271,12 +305,11 @@ namespace SzMVC.ViewModels
 
         /// <summary>Jumps back one full window. Clamped to 0 so it cannot go negative.</summary>
         private void SkipBackward() =>
-            SliderValue = Math.Max(0, SliderValue - WindowSeconds);
+            SliderValue = Math.Max(0, SliderValue - WindowSecondsSetting);
 
         /// <summary>Jumps forward one full window.</summary>
         private void SkipForward() =>
-            SliderValue = Math.Min(SliderMaximum, SliderValue + WindowSeconds);
-
+            SliderValue = Math.Min(SliderMaximum, SliderValue + WindowSecondsSetting);
         /// <summary>
         /// Delegates to the shared PlaybackService, then syncs IsPlaying
         /// so the Play/Pause button label updates via the converter binding.
@@ -285,6 +318,14 @@ namespace SzMVC.ViewModels
         {
             _playback.TogglePlayPause();
             IsPlaying = _playback.IsPlaying;
+
+            if (IsPlaying)
+            {
+                _pendingCaptureStart = null;
+                ClearSelection();
+                CaptureStatus = "Playback is running. Pause before marking a seizure.";
+            }
+            CommandManager.InvalidateRequerySuggested();
         }
 
         /// <summary>
@@ -293,9 +334,18 @@ namespace SzMVC.ViewModels
         /// First click: stores the point and prompts for a second click.
         /// Second click on a different channel: cancels and resets.
         /// Second click on the same channel: saves the seizure asynchronously.
+        ///
         /// </summary>
         private async void CapturePoint(SeizureCapturePoint point)
         {
+            if (IsPlaying)
+            {
+                _pendingCaptureStart = null;
+                ClearSelection();
+                CaptureStatus = "Pause playback before marking a seizure.";
+                return;
+            }
+
             // ── First click ───────────────────────────────────────────────────
             if (_pendingCaptureStart == null)
             {
@@ -324,9 +374,16 @@ namespace SzMVC.ViewModels
             }
 
             // ── Second click on same channel — show full box then save ────────
-            SelectionEndSecond = point.Second;   // draws the rectangle immediately
+            SelectionEndSecond = point.Second;
 
+            // Capture start and null the field BEFORE the await.
+            // Any click that arrives during the disk write will see null and
+            // start a fresh first-click cycle instead of firing a second save.
             SeizureCapturePoint start = _pendingCaptureStart;
+            _pendingCaptureStart = null;
+
+            _isSaving = true;
+            CommandManager.InvalidateRequerySuggested();
 
             try
             {
@@ -341,7 +398,7 @@ namespace SzMVC.ViewModels
                 int trueStart = Math.Min(start.Second, point.Second);
                 int trueEnd = Math.Max(start.Second, point.Second);
                 _savedSelections.Add(new SavedSeizureSelection(start.ChannelIndex, trueStart, trueEnd));
-                SavedSelections = _savedSelections.ToArray();   
+                SavedSelections = _savedSelections.ToArray();
 
                 CaptureStatus = $"Saved: {savedPath}";
             }
@@ -351,7 +408,8 @@ namespace SzMVC.ViewModels
             }
             finally
             {
-                _pendingCaptureStart = null;
+                _isSaving = false;
+                CommandManager.InvalidateRequerySuggested();
                 ClearSelection();
             }
         }
@@ -380,7 +438,7 @@ namespace SzMVC.ViewModels
             // seconds remaining. Read only what is available; minimum 1 second
             // to avoid a zero-length read.
             int available = Math.Max(1, _acqReader.durationSeconds - startSecond);
-            int secondsToRead = Math.Min(WindowSeconds, available);
+            int secondsToRead = Math.Min(WindowSecondsSetting, available);
 
             ChannelData = _acqReader.readChannels(startSecond, secondsToRead);
             ChannelLabels = _acqReader.channelLabels.ToArray();

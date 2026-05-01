@@ -5,6 +5,7 @@
         Title="SzMVC"
         Height="700"
         Width="1100">
+
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="*" />
@@ -12,8 +13,11 @@
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <!-- EEG Plot — all properties bound to ViewModel -->
-        <Border Grid.Row="0" Margin="20" BorderBrush="Black" BorderThickness="1" Background="White">
+        <Border Grid.Row="0"
+                Margin="20"
+                BorderBrush="Black"
+                BorderThickness="1"
+                Background="White">
             <views:EEGPlot
                 ChannelData="{Binding ChannelData}"
                 ChannelLabels="{Binding ChannelLabels}"
@@ -24,11 +28,11 @@
                 SelectionEndSecond="{Binding SelectionEndSecond}"
                 SelectionChannelIndex="{Binding SelectionChannelIndex}"
                 CapturePointCommand="{Binding CapturePointCommand}"
-                SavedSelections="{Binding SavedSelections}"/>
+                SavedSelections="{Binding SavedSelections}" />
         </Border>
 
-        <!-- Timeline slider — two-way bound so dragging updates ViewModel -->
-        <Grid Grid.Row="1" Margin="20,0,20,10">
+        <Grid Grid.Row="1"
+              Margin="20,0,20,10">
             <Slider Height="30"
                     Minimum="0"
                     Maximum="{Binding SliderMaximum}"
@@ -37,30 +41,66 @@
                     IsSnapToTickEnabled="True" />
         </Grid>
 
-        <!-- Playback controls — all use Commands -->
-        <Grid Grid.Row="2" Margin="20,0,20,20">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" />
-            </Grid.ColumnDefinitions>
+        <StackPanel Grid.Row="2"
+                    Orientation="Horizontal"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    Margin="20,0,20,20">
 
-            <Button Grid.Column="1"
-                    Content="⏮  Skip Back"
+            <Button Content="⏮  Skip Back"
                     Command="{Binding SkipBackwardCommand}"
-                    Cursor="Hand" Padding="10,5" Margin="5,0" />
+                    Cursor="Hand"
+                    Padding="10,5"
+                    Margin="5,0" />
 
-            <Button Grid.Column="2"
-                    Content="{Binding IsPlaying, Converter={StaticResource PlayPauseConverter}}"
+            <Button Content="{Binding IsPlaying, Converter={StaticResource PlayPauseConverter}}"
                     Command="{Binding TogglePlaybackCommand}"
-                    Cursor="Hand" Padding="10,5" Margin="5,0" />
+                    Cursor="Hand"
+                    Padding="10,5"
+                    Margin="5,0" />
 
-            <Button Grid.Column="3"
-                    Content="Skip Forward  ⏭"
+            <Button Content="Skip Forward  ⏭"
                     Command="{Binding SkipForwardCommand}"
-                    Cursor="Hand" Padding="10,5" Margin="5,0" />
-        </Grid>
+                    Cursor="Hand"
+                    Padding="10,5"
+                    Margin="5,0" />
+
+            <TextBlock Text="Pause between screens:"
+                       VerticalAlignment="Center"
+                       Margin="30,0,6,0" />
+
+            <ComboBox Width="80"
+                      VerticalAlignment="Center"
+                      SelectedValue="{Binding ScreenChangeDelaySeconds, Mode=TwoWay}"
+                      SelectedValuePath="Content">
+                <ComboBoxItem Content="1" />
+                <ComboBoxItem Content="2" />
+                <ComboBoxItem Content="3" />
+                <ComboBoxItem Content="4" />
+                <ComboBoxItem Content="5" />
+            </ComboBox>
+
+            <TextBlock Text="sec"
+                       VerticalAlignment="Center"
+                       Margin="6,0,20,0" />
+
+            <TextBlock Text="Window size:"
+                       VerticalAlignment="Center"
+                       Margin="10,0,6,0" />
+
+            <ComboBox Width="80"
+                      VerticalAlignment="Center"
+                      SelectedValue="{Binding WindowSecondsSetting, Mode=TwoWay}"
+                      SelectedValuePath="Content">
+                <ComboBoxItem Content="30" />
+                <ComboBoxItem Content="60" />
+                <ComboBoxItem Content="90" />
+            </ComboBox>
+
+            <TextBlock Text="sec"
+                       VerticalAlignment="Center"
+                       Margin="6,0,0,0" />
+
+        </StackPanel>
     </Grid>
 </Window>

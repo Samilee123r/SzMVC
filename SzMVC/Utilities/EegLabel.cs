@@ -25,9 +25,9 @@ namespace SzMVC
         /// overload covers every call site.
         /// </summary>
         internal static string Resolve(IReadOnlyList<string>? labels, int channelIndex)
-            => labels != null && channelIndex < labels.Count
-                ? labels[channelIndex]
-                : $"CH{channelIndex}";
+        => labels != null && channelIndex >= 0 && channelIndex < labels.Count
+        ? labels[channelIndex]
+        : $"CH{channelIndex}";
     }
 }
 

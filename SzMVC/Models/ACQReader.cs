@@ -336,7 +336,7 @@ namespace SzMVC.Models
             for (int i = 0; i < channelCount; i++)
             {
                 stream.Seek(extendedHeaderLength + (channelHeaderLength * i) + 6, SeekOrigin.Begin);
-                string label = readNullTerminatedAscii(reader);
+                string label = readNullTerminatedAscii(reader, channelHeaderLength - 6);
                 labels.Add(label);
             }
 
@@ -347,6 +347,12 @@ namespace SzMVC.Models
             // the beginning of the file (position 0).
             dataStartOffset = foreignHeaderLength + (4 * channelCount) + (channelHeaderLength * channelCount)
                               + extendedHeaderLength;
+
+            System.Diagnostics.Debug.Assert(
+            dataStartOffset > 0 && dataStartOffset < stream.Length,
+            $"Suspicious dataStartOffset={dataStartOffset} for '{filePath}'. " +
+            "Verify the formula against a hex editor — the ACQ format assumption " +
+            "may be incorrect for this file.");
 
             if (channelCount <= 0)
             {
@@ -422,18 +428,24 @@ namespace SzMVC.Models
         }
 
         /// <summary>
-        /// Reads a null-terminated ASCII string from the current reader position.
+        /// Reads a null-terminated ASCII string from the current reader position,
+        /// stopping at the null byte, end-of-stream, or maxBytes — whichever comes
+        /// first. The maxBytes guard prevents a malformed file with no null terminator
+        /// from consuming the rest of the header as a single garbage label.
         /// StringBuilder is used to avoid building a temporary byte list and array.
         /// </summary>
         /// <param name="reader">Reader positioned at the start of the string.</param>
+        /// <param name="maxBytes">Maximum bytes to read before stopping. Default 256.</param>
         /// <returns>The decoded ASCII string.</returns>
-        private static string readNullTerminatedAscii(BinaryReader reader)
+        private static string readNullTerminatedAscii(BinaryReader reader, int maxBytes = 256)
         {
             StringBuilder builder = new StringBuilder();
+            int bytesRead = 0;
 
-            while (reader.BaseStream.Position < reader.BaseStream.Length)
+            while (bytesRead < maxBytes && reader.BaseStream.Position < reader.BaseStream.Length)
             {
                 byte value = reader.ReadByte();
+                bytesRead++;
 
                 if (value == 0)
                 {

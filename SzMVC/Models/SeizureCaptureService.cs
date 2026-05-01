@@ -10,6 +10,13 @@ namespace SzMVC.Models
     {
         private readonly AcqReader _acqReader;
 
+        /// <summary>
+        /// In-memory seizure count per animal ID. Populated on first access from
+        /// the summary file, then incremented locally so the file is not re-read
+        /// on every save.
+        /// </summary>
+        private readonly Dictionary<string, int> _seizureCounts = new();
+
         public SeizureCaptureService(AcqReader acqReader)
         {
             _acqReader = acqReader ?? throw new ArgumentNullException(nameof(acqReader));
@@ -106,21 +113,29 @@ namespace SzMVC.Models
                 $"{baseFileName}\t{animalId}\t{seizureNumber}\t{startSecond}\t{endSecond}\t{durationSeconds}\t{snippetFileName}");
         }
 
-        private static int GetNextSeizureNumber(string summaryPath, string animalId)
+        /// <summary>
+        /// Returns the next seizure number for the given animal ID and increments
+        /// the in-memory counter. On the first call for a given ID the count is
+        /// cold-started by reading the summary file once; subsequent calls return
+        /// the cached value without touching disk.
+        /// </summary>
+        private int GetNextSeizureNumber(string summaryPath, string animalId)
         {
-            if (!File.Exists(summaryPath))
-                return 1;
+            if (!_seizureCounts.ContainsKey(animalId))
+            {
+                _seizureCounts[animalId] = File.Exists(summaryPath)
+                    ? File.ReadLines(summaryPath)
+                          .Skip(1)
+                          .Count(line =>
+                          {
+                              string[] parts = line.Split('\t');
+                              return parts.Length >= 2 &&
+                                     string.Equals(parts[1], animalId, StringComparison.OrdinalIgnoreCase);
+                          })
+                    : 0;
+            }
 
-            int count = File.ReadLines(summaryPath)
-                .Skip(1)
-                .Count(line =>
-                {
-                    string[] parts = line.Split('\t');
-                    return parts.Length >= 2 &&
-                           string.Equals(parts[1], animalId, StringComparison.OrdinalIgnoreCase);
-                });
-
-            return count + 1;
+            return ++_seizureCounts[animalId];
         }
 
         private static string GetBaseAcqName(string acqPath)

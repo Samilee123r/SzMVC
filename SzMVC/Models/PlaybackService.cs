@@ -39,6 +39,10 @@ namespace SzMVC.Models
         /// </summary>
         public int DurationSeconds { get; private set; }
 
+        public int ScreenChangeDelaySeconds { get; private set; } = 2;
+
+        public int StepSeconds { get; set; } = 30;
+
         /// <summary>
         /// True when the timer is running (playing), false when stopped (paused).
         /// ViewModels bind their IsPlaying property to this via TogglePlayPause().
@@ -46,8 +50,8 @@ namespace SzMVC.Models
         public bool IsPlaying => _timer.IsEnabled;
 
         /// <summary>
-        /// Fired once per second while playing, with the new CurrentSecond value.
-        ///
+        /// Fired once per screen-change interval while playing, with the new CurrentSecond value.
+        /// 
         /// Both the EEG ViewModel and the Video ViewModel subscribe here.
         /// Each subscriber updates its own bound properties independently.
         /// This is the mechanism that keeps multiple windows in sync without
@@ -62,7 +66,7 @@ namespace SzMVC.Models
         /// </summary>
         public PlaybackService()
         {
-            _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(ScreenChangeDelaySeconds) };
             _timer.Tick += OnTick;
         }
 
@@ -112,6 +116,12 @@ namespace SzMVC.Models
             if (_timer.IsEnabled) Pause(); else Play();
         }
 
+        public void SetScreenChangeDelay(int seconds)
+        {
+            ScreenChangeDelaySeconds = Math.Max(1, seconds);
+            _timer.Interval = TimeSpan.FromSeconds(ScreenChangeDelaySeconds);
+        }
+
         /// <summary>
         /// Timer callback — fires once per second on the UI thread.
         /// Increments CurrentSecond and notifies all subscribers via the Tick event.
@@ -125,8 +135,7 @@ namespace SzMVC.Models
                 Pause();
                 return;
             }
-
-            CurrentSecond++;
+            CurrentSecond = Math.Min(CurrentSecond + StepSeconds, DurationSeconds);
             Tick?.Invoke(this, CurrentSecond);
         }
     }
