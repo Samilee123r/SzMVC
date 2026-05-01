@@ -16,7 +16,7 @@ namespace SzMVC
             MainWindowViewModel vm = new MainWindowViewModel(acqReader, playback);
             DataContext = vm;
 
-            string acqPath = @"C:\YourFolder\your_file.acq";
+            string acqPath = @"C:\Users\Sam\Desktop\Test\123\20200220\20211124-000008-000.acq";
             vm.Initialize(acqPath);
         }
     }

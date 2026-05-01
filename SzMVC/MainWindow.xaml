@@ -19,7 +19,12 @@
                 ChannelLabels="{Binding ChannelLabels}"
                 SampleRate="{Binding SampleRate}"
                 StartSecond="{Binding StartSecond}"
-                WindowSeconds="{Binding WindowSecondsValue}" />
+                WindowSeconds="{Binding WindowSecondsValue}"
+                SelectionStartSecond="{Binding SelectionStartSecond}"
+                SelectionEndSecond="{Binding SelectionEndSecond}"
+                SelectionChannelIndex="{Binding SelectionChannelIndex}"
+                CapturePointCommand="{Binding CapturePointCommand}"
+                SavedSelections="{Binding SavedSelections}"/>
         </Border>
 
         <!-- Timeline slider — two-way bound so dragging updates ViewModel -->
