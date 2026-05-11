@@ -28,6 +28,12 @@ using System.Windows.Shapes;
 using SzMVC.ViewModels;
 using System.Collections.Generic;
 using System.Windows.Threading;
+using UserControl = System.Windows.Controls.UserControl;
+using Panel = System.Windows.Controls.Panel;
+using Point = System.Windows.Point;
+using Rectangle = System.Windows.Shapes.Rectangle;
+using Color = System.Windows.Media.Color;
+using Brushes = System.Windows.Media.Brushes;
 
 namespace SzMVC.Views
 {
@@ -54,6 +60,13 @@ namespace SzMVC.Views
         /// firing a full canvas rebuild — only the last-queued pass actually runs.
         /// </summary>
         private bool _redrawPending;
+
+        private readonly DispatcherTimer playbackMarkerTimer = new DispatcherTimer();
+        
+        private DateTime markerStartTime;
+        
+        private Line? playbackMarkerLine;
+
 
         // ── Dependency properties ─────────────────────────────────────────────
 
@@ -111,6 +124,20 @@ namespace SzMVC.Views
             DependencyProperty.Register(
                 nameof(SavedSelections), typeof(SavedSeizureSelection[]), typeof(EEGPlot),
                 new PropertyMetadata(null, OnPlotDataChanged));
+
+        public static readonly DependencyProperty PlaybackMarkerRunningProperty =
+            DependencyProperty.Register(
+                nameof(PlaybackMarkerRunning),
+                typeof(bool),
+                typeof(EEGPlot),
+                new PropertyMetadata(false, OnPlaybackMarkerChanged));
+
+        public static readonly DependencyProperty PlaybackMarkerDurationSecondsProperty =
+            DependencyProperty.Register(
+                nameof(PlaybackMarkerDurationSeconds),
+                typeof(int),
+                typeof(EEGPlot),
+                new PropertyMetadata(2));
 
 
 
@@ -183,6 +210,18 @@ namespace SzMVC.Views
             set => SetValue(SelectionChannelIndexProperty, value);
         }
 
+        public bool PlaybackMarkerRunning
+        {
+            get => (bool)GetValue(PlaybackMarkerRunningProperty);
+            set => SetValue(PlaybackMarkerRunningProperty, value);
+        }
+
+        public int PlaybackMarkerDurationSeconds
+        {
+            get => (int)GetValue(PlaybackMarkerDurationSecondsProperty);
+            set => SetValue(PlaybackMarkerDurationSecondsProperty, value);
+        }
+
         /// <summary>
         /// All confirmed seizure selections. EEGPlot draws a darker box for
         /// any entry whose time range overlaps the current window.
@@ -202,6 +241,8 @@ namespace SzMVC.Views
             InitializeComponent();
             PlotCanvas.SizeChanged += (_, __) => ScheduleRedraw();
             PlotCanvas.MouseLeftButtonDown += OnPlotMouseLeftButtonDown;
+            playbackMarkerTimer.Interval = TimeSpan.FromMilliseconds(16);
+            playbackMarkerTimer.Tick += OnPlaybackMarkerTimerTick;
         }
 
         /// <summary>
@@ -301,6 +342,12 @@ namespace SzMVC.Views
 
             DrawTimeAxis(canvasWidth, canvasHeight, plotWidth);
             DrawSelectionOverlay(canvasWidth, canvasHeight, plotWidth);
+            
+            if (PlaybackMarkerRunning)
+            {
+                playbackMarkerLine = null;
+                EnsurePlaybackMarkerLine();
+            }
         }
 
         /// <summary>
@@ -554,5 +601,81 @@ namespace SzMVC.Views
             Canvas.SetTop(rect, rowTop);
             PlotCanvas.Children.Add(rect);
         }
+
+        private static void OnPlaybackMarkerChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+        {
+            EEGPlot plot = (EEGPlot)d;
+
+            if ((bool)e.NewValue)
+                plot.StartPlaybackMarker();
+            else
+                plot.StopPlaybackMarker();
+        }
+
+        private void StartPlaybackMarker()
+        {
+            markerStartTime = DateTime.Now;
+            EnsurePlaybackMarkerLine();
+            playbackMarkerTimer.Start();
+        }
+
+        private void StopPlaybackMarker()
+        {
+            playbackMarkerTimer.Stop();
+
+            if (playbackMarkerLine != null)
+                playbackMarkerLine.Visibility = Visibility.Collapsed;
+        }
+
+        private void EnsurePlaybackMarkerLine()
+        {
+            if (playbackMarkerLine != null) return;
+
+            playbackMarkerLine = new Line
+            {
+                Y1 = 0,
+                Y2 = PlotCanvas.ActualHeight,
+                Stroke = Brushes.LimeGreen,
+                StrokeThickness = 3,
+                IsHitTestVisible = false
+            };
+
+            PlotCanvas.Children.Add(playbackMarkerLine);
+        }
+
+        private void OnPlaybackMarkerTimerTick(object? sender, EventArgs e)
+        {
+            if (!PlaybackMarkerRunning || WindowSeconds <= 0)
+                return;
+
+            double canvasHeight = PlotCanvas.ActualHeight;
+            double plotWidth = PlotCanvas.ActualWidth - LabelColumnWidth;
+
+            if (canvasHeight <= 0 || plotWidth <= 0)
+                return;
+
+            EnsurePlaybackMarkerLine();
+
+            double duration = Math.Max(1, PlaybackMarkerDurationSeconds);
+            double elapsed = (DateTime.Now - markerStartTime).TotalSeconds;
+            double progress = elapsed / duration;
+
+            if (progress >= 1.0)
+            {
+                markerStartTime = DateTime.Now;
+                progress = 0;
+            }
+
+            double x = LabelColumnWidth + progress * plotWidth;
+
+            playbackMarkerLine!.X1 = x;
+            playbackMarkerLine.X2 = x;
+            playbackMarkerLine.Y1 = 0;
+            playbackMarkerLine.Y2 = canvasHeight;
+            playbackMarkerLine.Visibility = Visibility.Visible;
+
+            Panel.SetZIndex(playbackMarkerLine, 999);
+        }
+
     }
 }

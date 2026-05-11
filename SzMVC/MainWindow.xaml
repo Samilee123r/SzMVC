@@ -28,7 +28,9 @@
                 SelectionEndSecond="{Binding SelectionEndSecond}"
                 SelectionChannelIndex="{Binding SelectionChannelIndex}"
                 CapturePointCommand="{Binding CapturePointCommand}"
-                SavedSelections="{Binding SavedSelections}" />
+                SavedSelections="{Binding SavedSelections}"
+                PlaybackMarkerRunning="{Binding PlaybackMarkerRunning}"
+                PlaybackMarkerDurationSeconds="{Binding PlaybackMarkerDurationSeconds}"/>
         </Border>
 
         <Grid Grid.Row="1"
@@ -64,6 +66,11 @@
                     Cursor="Hand"
                     Padding="10,5"
                     Margin="5,0" />
+
+            <Button Content="{Binding SpeedText}"
+                    Command="{Binding ToggleSpeedCommand}"
+                    Width="140"
+                    Height="35"/>
 
             <TextBlock Text="Pause between screens:"
                        VerticalAlignment="Center"

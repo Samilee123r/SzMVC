@@ -43,6 +43,13 @@ namespace SzMVC.Models
 
         public int StepSeconds { get; set; } = 30;
 
+        public bool IsFastMode { get; private set; } = true;
+
+        public event EventHandler? SpeedChanged;
+
+
+        public event EventHandler? PlaybackStateChanged;
+
         /// <summary>
         /// True when the timer is running (playing), false when stopped (paused).
         /// ViewModels bind their IsPlaying property to this via TogglePlayPause().
@@ -92,34 +99,36 @@ namespace SzMVC.Models
             CurrentSecond = Math.Max(0, Math.Min(second, DurationSeconds));
         }
 
-        /// <summary>
-        /// Starts the playback timer if it is not already running.
-        /// </summary>
         public void Play()
         {
-            if (!_timer.IsEnabled) _timer.Start();
+            if (!_timer.IsEnabled)
+            {
+                _timer.Start();
+                PlaybackStateChanged?.Invoke(this, EventArgs.Empty);
+            }
         }
 
-        /// <summary>
-        /// Stops the playback timer if it is currently running.
-        /// </summary>
         public void Pause()
         {
-            if (_timer.IsEnabled) _timer.Stop();
+            if (_timer.IsEnabled)
+            {
+                _timer.Stop();
+                PlaybackStateChanged?.Invoke(this, EventArgs.Empty);
+            }
         }
 
-        /// <summary>
-        /// Switches between playing and paused.
-        /// </summary>
         public void TogglePlayPause()
         {
-            if (_timer.IsEnabled) Pause(); else Play();
+            if (_timer.IsEnabled)
+                Pause();
+            else
+                Play();
         }
 
         public void SetScreenChangeDelay(int seconds)
         {
             ScreenChangeDelaySeconds = Math.Max(1, seconds);
-            _timer.Interval = TimeSpan.FromSeconds(ScreenChangeDelaySeconds);
+            ApplyTimerInterval();
         }
 
         /// <summary>
@@ -131,12 +140,32 @@ namespace SzMVC.Models
         {
             if (CurrentSecond >= DurationSeconds)
             {
-                // Reached the end of the recording — stop without firing Tick.
                 Pause();
                 return;
             }
-            CurrentSecond = Math.Min(CurrentSecond + StepSeconds, DurationSeconds);
+
+            int step = IsFastMode
+                ? StepSeconds
+                : 1;
+
+            CurrentSecond = Math.Min(CurrentSecond + step, DurationSeconds);
             Tick?.Invoke(this, CurrentSecond);
+        }
+
+        public void ToggleSpeed()
+        {
+            IsFastMode = !IsFastMode;
+
+            ApplyTimerInterval();
+
+            SpeedChanged?.Invoke(this, EventArgs.Empty);
+        }
+
+        private void ApplyTimerInterval()
+        {
+            _timer.Interval = IsFastMode
+                ? TimeSpan.FromSeconds(ScreenChangeDelaySeconds) // fast jump
+                : TimeSpan.FromSeconds(1); // real-time
         }
     }
 }

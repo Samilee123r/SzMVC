@@ -16,6 +16,7 @@
 
 using System;
 using System.Linq;
+using System.Security.RightsManagement;
 using System.Windows.Input;
 using SzMVC.Models;
 
@@ -46,6 +47,14 @@ namespace SzMVC.ViewModels
         private readonly List<SavedSeizureSelection> _savedSelections = new();
 
         private SavedSeizureSelection[] _savedSelectionsSnapshot = Array.Empty<SavedSeizureSelection>();
+
+        public bool PlaybackMarkerRunning => IsPlaying;
+
+        public bool IsFastMode => _playback.IsFastMode;
+
+        public string SpeedText => IsFastMode ? "Fast" : "Real Time";
+
+        public int PlaybackMarkerDurationSeconds => ScreenChangeDelaySeconds;
         /// <summary>
         /// Snapshot of all confirmed seizure selections.
         /// Replaced (not mutated) on every save so EEGPlot's DP change
@@ -98,7 +107,13 @@ namespace SzMVC.ViewModels
         public bool IsPlaying
         {
             get => _isPlaying;
-            private set => SetProperty(ref _isPlaying, value);
+            private set
+            {
+                if(SetProperty(ref _isPlaying, value))
+                {
+                    OnPropertyChanged(nameof(PlaybackMarkerRunning));
+                }
+            }
         }
 
         private int[][] _channelData = Array.Empty<int[]>();
@@ -207,6 +222,7 @@ namespace SzMVC.ViewModels
                 if(SetProperty(ref _screenChangeDelaySeconds, Math.Max(1, value)))
                 {
                     _playback.SetScreenChangeDelay(_screenChangeDelaySeconds);
+                    OnPropertyChanged(nameof(PlaybackMarkerDurationSeconds));
                 }
             }
         }
@@ -231,6 +247,8 @@ namespace SzMVC.ViewModels
                 }
             }
         }
+
+        public ICommand ToggleSpeedCommand { get; }
 
         /// <summary>Moves the window back by one WindowSeconds step.</summary>
         public ICommand SkipBackwardCommand { get; }
@@ -280,6 +298,14 @@ namespace SzMVC.ViewModels
                 _sliderValue = second;
                 OnPropertyChanged(nameof(SliderValue));
                 RenderAtSecond(second);
+            };
+
+            ToggleSpeedCommand = new RelayCommand(ToggleSpeed);
+
+            _playback.SpeedChanged += (_, __) =>
+            {
+                OnPropertyChanged(nameof(IsFastMode));
+                OnPropertyChanged(nameof(SpeedText));
             };
         }
 
@@ -445,6 +471,14 @@ namespace SzMVC.ViewModels
             SampleRate = _acqReader.sampleRate;
             StartSecond = startSecond;
             WindowSecondsValue = secondsToRead;
+        }
+
+        private void ToggleSpeed()
+        {
+            _playback.ToggleSpeed();
+
+            OnPropertyChanged(nameof(IsFastMode));
+            OnPropertyChanged(nameof(SpeedText));
         }
     }
 }
