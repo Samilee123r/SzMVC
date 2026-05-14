@@ -17,6 +17,20 @@ namespace SzMVC.Models
         /// </summary>
         private readonly Dictionary<string, int> _seizureCounts = new();
 
+        public sealed class ExistingSeizureRecord
+        {
+            public string AnimalId { get; }
+            public int StartSecond { get; }
+            public int EndSecond { get; }
+
+            public ExistingSeizureRecord(string animalId, int startSecond, int endSecond)
+            {
+                AnimalId = animalId;
+                StartSecond = startSecond;
+                EndSecond = endSecond;
+            }
+        }
+
         public SeizureCaptureService(AcqReader acqReader)
         {
             _acqReader = acqReader ?? throw new ArgumentNullException(nameof(acqReader));
@@ -68,6 +82,76 @@ namespace SzMVC.Models
                 snippetFileName);
 
             return snippetPath;
+        }
+
+        public IReadOnlyList<ExistingSeizureRecord> LoadExistingSeizures()
+        {
+            if (!_acqReader.isOpen)
+                throw new InvalidOperationException("No ACQ file is open.");
+
+            _seizureCounts.Clear();
+
+            string acqFolder = Path.GetDirectoryName(_acqReader.filePath) ?? "";
+            string seizureFolder = Path.Combine(acqFolder, "Seizure");
+            string baseFileName = GetBaseAcqName(_acqReader.filePath);
+            string summaryPath = Path.Combine(seizureFolder, $"{baseFileName}_AllSeizures.txt");
+
+            if (!File.Exists(summaryPath))
+                return Array.Empty<ExistingSeizureRecord>();
+
+            List<ExistingSeizureRecord> records = new();
+
+            foreach (string line in File.ReadLines(summaryPath).Skip(1))
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                    continue;
+
+                string[] parts = line.Split('\t');
+
+                // Expected current format:
+                // 0 File
+                // 1 Animal ID
+                // 2 Seizure Number
+                // 3 Start Second
+                // 4 End Second
+                // 5 Duration Seconds
+                // 6 Snippet File
+                if (parts.Length < 5)
+                    continue;
+
+                string fileName = parts[0].Trim();
+                string animalId = parts[1].Trim();
+
+                if (!string.Equals(fileName, baseFileName, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                if (!int.TryParse(parts[3], out int startSecond))
+                    continue;
+
+                if (!int.TryParse(parts[4], out int endSecond))
+                    continue;
+
+                int trueStart = Math.Min(startSecond, endSecond);
+                int trueEnd = Math.Max(startSecond, endSecond);
+
+                if (trueEnd <= trueStart)
+                    continue;
+
+                records.Add(new ExistingSeizureRecord(animalId, trueStart, trueEnd));
+
+                // Keep seizure numbering correct after loading prior records.
+                // The next save for this animal should continue after the highest
+                // seizure number already found in the summary file.
+                if (parts.Length >= 3 && int.TryParse(parts[2], out int seizureNumber))
+                {
+                    if (_seizureCounts.TryGetValue(animalId, out int currentMax))
+                        _seizureCounts[animalId] = Math.Max(currentMax, seizureNumber);
+                    else
+                        _seizureCounts[animalId] = seizureNumber;
+                }
+            }
+
+            return records;
         }
 
         private static async Task WriteIndividualSeizureFileAsync(

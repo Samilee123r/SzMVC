@@ -26,6 +26,8 @@ namespace SzMVC.Models
         /// </summary>
         private readonly DispatcherTimer _timer;
 
+        public event EventHandler<int>? Seeked;
+
         /// <summary>
         /// Current playback position in whole seconds.
         /// Updated on every tick or when Seek() is called.
@@ -43,7 +45,10 @@ namespace SzMVC.Models
 
         public int StepSeconds { get; set; } = 30;
 
-        public bool IsFastMode { get; private set; } = true;
+        public int WindowSeconds { get; private set; } = 60;
+
+        public bool IsFastMode { get; private set; } = false;
+
 
         public event EventHandler? SpeedChanged;
 
@@ -88,15 +93,10 @@ namespace SzMVC.Models
             DurationSeconds = durationSeconds;
         }
 
-        /// <summary>
-        /// Moves the playback position to a specific second.
-        /// Clamps the value to [0, DurationSeconds] so callers do not need
-        /// to guard against out-of-range seeks.
-        /// </summary>
-        /// <param name="second">Target playback position in seconds.</param>
         public void Seek(int second)
         {
             CurrentSecond = Math.Max(0, Math.Min(second, DurationSeconds));
+            Seeked?.Invoke(this, CurrentSecond);
         }
 
         public void Play()
@@ -125,6 +125,12 @@ namespace SzMVC.Models
                 Play();
         }
 
+        public void SetWindowSeconds(int seconds)
+        {
+            WindowSeconds = Math.Max(1, seconds);
+            ApplyTimerInterval(); // re-apply interval if timer is already running
+        }
+
         public void SetScreenChangeDelay(int seconds)
         {
             ScreenChangeDelaySeconds = Math.Max(1, seconds);
@@ -144,9 +150,7 @@ namespace SzMVC.Models
                 return;
             }
 
-            int step = IsFastMode
-                ? StepSeconds
-                : 1;
+            int step = IsFastMode ? StepSeconds : 1;
 
             CurrentSecond = Math.Min(CurrentSecond + step, DurationSeconds);
             Tick?.Invoke(this, CurrentSecond);
@@ -164,8 +168,18 @@ namespace SzMVC.Models
         private void ApplyTimerInterval()
         {
             _timer.Interval = IsFastMode
-                ? TimeSpan.FromSeconds(ScreenChangeDelaySeconds) // fast jump
-                : TimeSpan.FromSeconds(1); // real-time
+                ? TimeSpan.FromSeconds(ScreenChangeDelaySeconds)
+                : TimeSpan.FromSeconds(1);
+        }
+
+        public void SetRealTimeMode()
+        {
+            if (IsFastMode)
+            {
+                IsFastMode = false;
+                ApplyTimerInterval();
+                SpeedChanged?.Invoke(this, EventArgs.Empty);
+            }
         }
     }
 }

@@ -67,6 +67,8 @@ namespace SzMVC.Views
         
         private Line? playbackMarkerLine;
 
+        private int markerAnchorSecond;
+
 
         // ── Dependency properties ─────────────────────────────────────────────
 
@@ -137,7 +139,14 @@ namespace SzMVC.Views
                 nameof(PlaybackMarkerDurationSeconds),
                 typeof(int),
                 typeof(EEGPlot),
-                new PropertyMetadata(2));
+                new PropertyMetadata(2, OnPlaybackMarkerTimingChanged));
+
+        public static readonly DependencyProperty PlaybackSecondProperty =
+            DependencyProperty.Register(
+                nameof(PlaybackSecond),
+                typeof(int),
+                typeof(EEGPlot),
+                new PropertyMetadata(0, OnPlaybackSecondChanged));
 
 
 
@@ -153,6 +162,12 @@ namespace SzMVC.Views
         {
             get => (string[])GetValue(ChannelLabelsProperty);
             set => SetValue(ChannelLabelsProperty, value);
+        }
+
+        public int PlaybackSecond
+        {
+            get => (int)GetValue(PlaybackSecondProperty);
+            set => SetValue(PlaybackSecondProperty, value);
         }
 
         /// <summary>Samples per second.</summary>
@@ -347,6 +362,7 @@ namespace SzMVC.Views
             {
                 playbackMarkerLine = null;
                 EnsurePlaybackMarkerLine();
+                UpdatePlaybackMarkerLine();
             }
         }
 
@@ -612,10 +628,31 @@ namespace SzMVC.Views
                 plot.StopPlaybackMarker();
         }
 
+        private static void OnPlaybackSecondChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+        {
+            EEGPlot plot = (EEGPlot)d;
+
+            plot.markerAnchorSecond = (int)e.NewValue;
+            plot.markerStartTime = DateTime.Now;
+            plot.UpdatePlaybackMarkerLine();
+        }
+
+        private static void OnPlaybackMarkerTimingChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+        {
+            EEGPlot plot = (EEGPlot)d;
+
+            plot.markerAnchorSecond = plot.PlaybackSecond;
+            plot.markerStartTime = DateTime.Now;
+            plot.UpdatePlaybackMarkerLine();
+        }
+
         private void StartPlaybackMarker()
         {
+            markerAnchorSecond = PlaybackSecond;
             markerStartTime = DateTime.Now;
+            playbackMarkerLine = null;
             EnsurePlaybackMarkerLine();
+            UpdatePlaybackMarkerLine();
             playbackMarkerTimer.Start();
         }
 
@@ -641,9 +678,13 @@ namespace SzMVC.Views
             };
 
             PlotCanvas.Children.Add(playbackMarkerLine);
+            Panel.SetZIndex(playbackMarkerLine, 999);
         }
 
         private void OnPlaybackMarkerTimerTick(object? sender, EventArgs e)
+            => UpdatePlaybackMarkerLine();
+
+        private void UpdatePlaybackMarkerLine()
         {
             if (!PlaybackMarkerRunning || WindowSeconds <= 0)
                 return;
@@ -656,17 +697,34 @@ namespace SzMVC.Views
 
             EnsurePlaybackMarkerLine();
 
-            double duration = Math.Max(1, PlaybackMarkerDurationSeconds);
-            double elapsed = (DateTime.Now - markerStartTime).TotalSeconds;
-            double progress = elapsed / duration;
+            double elapsed = Math.Max(0, (DateTime.Now - markerStartTime).TotalSeconds);
+            double secondsIntoWindow;
 
-            if (progress >= 1.0)
+            // In fast mode PlaybackMarkerDurationSeconds is the short screen-change
+            // delay, so sweep across the displayed window during that delay.
+            // In real-time mode it equals the window length, so use the absolute
+            // PlaybackSecond and keep the marker aligned with the video clock.
+            bool fastSweep = PlaybackMarkerDurationSeconds > 0 &&
+                             PlaybackMarkerDurationSeconds < WindowSeconds;
+
+            if (fastSweep)
             {
-                markerStartTime = DateTime.Now;
-                progress = 0;
+                double progress = elapsed / Math.Max(1, PlaybackMarkerDurationSeconds);
+                progress = Math.Max(0, Math.Min(1, progress));
+                secondsIntoWindow = progress * WindowSeconds;
+            }
+            else
+            {
+                double effectiveSecond = markerAnchorSecond + elapsed;
+                secondsIntoWindow = effectiveSecond - StartSecond;
             }
 
-            double x = LabelColumnWidth + progress * plotWidth;
+            // Clamp instead of hiding. This prevents the marker from disappearing
+            // for a fraction of a second if the UI timer and playback timer are
+            // not processed on exactly the same dispatcher frame.
+            secondsIntoWindow = Math.Max(0, Math.Min(WindowSeconds, secondsIntoWindow));
+
+            double x = LabelColumnWidth + (secondsIntoWindow / WindowSeconds) * plotWidth;
 
             playbackMarkerLine!.X1 = x;
             playbackMarkerLine.X2 = x;

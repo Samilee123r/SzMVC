@@ -45,12 +45,24 @@ namespace SzMVC.Views
             if (mediaPlayer == null || DataContext is not VideoWindowViewModel vm)
                 return;
 
-            ApplySpeed(vm);
-
             if (vm.IsPlaying)
-                mediaPlayer.Play();
+            {
+                if (vm.IsFastMode)
+                {
+                    // Fast mode: stop rendering entirely → blank screen.
+                    mediaPlayer.Stop();
+                }
+                else
+                {
+                    // Real-time: seek to current second and let VLC play continuously.
+                    mediaPlayer.Time = vm.CurrentSecond * 1000L;
+                    mediaPlayer.Play();
+                }
+            }
             else
+            {
                 mediaPlayer.Pause();
+            }
         }
 
         private void OnSpeedChanged()
@@ -58,7 +70,17 @@ namespace SzMVC.Views
             if (mediaPlayer == null || DataContext is not VideoWindowViewModel vm)
                 return;
 
-            ApplySpeed(vm);
+            if (vm.IsFastMode)
+            {
+                // Switched to fast mode — blank the screen immediately.
+                mediaPlayer.Stop();
+            }
+            else if (vm.IsPlaying)
+            {
+                // Switched back to real-time while playing — sync video and resume.
+                mediaPlayer.Time = vm.CurrentSecond * 1000L;
+                mediaPlayer.Play();
+            }
         }
 
         private void OnSeekRequested(int eegSecond)
@@ -66,10 +88,18 @@ namespace SzMVC.Views
             if (mediaPlayer == null || DataContext is not VideoWindowViewModel vm)
                 return;
 
-            if (!vm.IsFastMode)
-                return;
+            long targetTime = eegSecond * 1000L;
 
-            mediaPlayer.Time = eegSecond * 1000L;
+            if (vm.IsPlaying && !vm.IsFastMode)
+            {
+                if (!mediaPlayer.IsPlaying)
+                    mediaPlayer.Play();
+
+                mediaPlayer.Time = targetTime;
+                return;
+            }
+
+            mediaPlayer.Time = targetTime;
         }
 
         private void ApplySpeed(VideoWindowViewModel vm)
@@ -77,10 +107,7 @@ namespace SzMVC.Views
             if (mediaPlayer == null)
                 return;
 
-            if (vm.IsFastMode)
-                mediaPlayer.SetRate(4.0f);
-            else
-                mediaPlayer.SetRate(1.0f);
+            mediaPlayer.SetRate(1.0f);
         }
 
         private void OnClosed(object? sender, EventArgs e)

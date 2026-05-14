@@ -33,6 +33,11 @@ namespace SzMVC.ViewModels
             this.playback.Tick += (_, second) =>
             {
                 CurrentSecond = second;
+            };
+
+            this.playback.Seeked += (_, second) =>
+            {
+                CurrentSecond = second;
                 SeekRequested?.Invoke(second);
             };
 
@@ -47,6 +52,7 @@ namespace SzMVC.ViewModels
                 OnPropertyChanged(nameof(IsFastMode));
                 SpeedChanged?.Invoke();
             };
+
         }
     }
 }

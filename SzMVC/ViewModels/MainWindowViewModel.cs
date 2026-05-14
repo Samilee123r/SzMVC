@@ -16,7 +16,7 @@
 
 using System;
 using System.Linq;
-using System.Security.RightsManagement;
+using System.Collections.Generic;
 using System.Windows.Input;
 using SzMVC.Models;
 
@@ -42,6 +42,8 @@ namespace SzMVC.ViewModels
 
         private bool _isSaving;
 
+        private bool _isSeizureCaptureMode;
+
         private int _screenChangeDelaySeconds = 2;
 
         private readonly List<SavedSeizureSelection> _savedSelections = new();
@@ -52,9 +54,12 @@ namespace SzMVC.ViewModels
 
         public bool IsFastMode => _playback.IsFastMode;
 
-        public string SpeedText => IsFastMode ? "Fast" : "Real Time";
+        public string SpeedText => IsFastMode ? "Real Time" : "Fast Play";
 
-        public int PlaybackMarkerDurationSeconds => ScreenChangeDelaySeconds;
+        public string SeizureCaptureModeText => IsSeizureCaptureMode ? "Seizure Capture: On" : "Seizure Capture: Off";
+
+        public int PlaybackMarkerDurationSeconds => IsFastMode ? ScreenChangeDelaySeconds : WindowSecondsSetting;
+
         /// <summary>
         /// Snapshot of all confirmed seizure selections.
         /// Replaced (not mutated) on every save so EEGPlot's DP change
@@ -65,6 +70,19 @@ namespace SzMVC.ViewModels
         {
             get => _savedSelectionsSnapshot;
             private set => SetProperty(ref _savedSelectionsSnapshot, value);
+        }
+
+        private int _playbackSecond;
+
+        /// <summary>
+        /// Absolute recording second currently being played by the shared playback clock.
+        /// Bound to EEGPlot so the green playback marker is positioned from the
+        /// real playback time instead of from an independent animation timer.
+        /// </summary>
+        public int PlaybackSecond
+        {
+            get => _playbackSecond;
+            private set => SetProperty(ref _playbackSecond, Math.Max(0, value));
         }
 
         private int _sliderMaximum;
@@ -91,10 +109,12 @@ namespace SzMVC.ViewModels
             get => _sliderValue;
             set
             {
-                if (SetProperty(ref _sliderValue, value))
+                int newValue = ClampWindowStart(value);
+
+                if (SetProperty(ref _sliderValue, newValue))
                 {
-                    _playback.Seek(value);
-                    RenderAtSecond(value);
+                    RenderAtSecond(newValue);
+                    _playback.Seek(newValue);
                 }
             }
         }
@@ -214,6 +234,16 @@ namespace SzMVC.ViewModels
             private set => SetProperty(ref _selectionChannelIndex, value);
         }
 
+        public bool IsSeizureCaptureMode
+        {
+            get => _isSeizureCaptureMode;
+            private set
+            {
+                if (SetProperty(ref _isSeizureCaptureMode, value))
+                    OnPropertyChanged(nameof(SeizureCaptureModeText));
+            }
+        }
+
         public int ScreenChangeDelaySeconds
         {
             get => _screenChangeDelaySeconds;
@@ -236,9 +266,11 @@ namespace SzMVC.ViewModels
 
                 if (SetProperty(ref _windowSecondsSetting, newValue))
                 {
-                    _playback.StepSeconds = Math.Max(1, WindowSecondsSetting / 2);
+                    _playback.StepSeconds = Math.Max(1, WindowSecondsSetting);   // was /2 — fix to full window
+                    _playback.SetWindowSeconds(WindowSecondsSetting);            // ADD THIS
 
                     SliderMaximum = Math.Max(0, _acqReader.durationSeconds - WindowSecondsSetting);
+                    OnPropertyChanged(nameof(PlaybackMarkerDurationSeconds));    // ADD THIS
 
                     if (SliderValue > SliderMaximum)
                         SliderValue = SliderMaximum;
@@ -266,6 +298,8 @@ namespace SzMVC.ViewModels
         /// </summary>
         public ICommand CapturePointCommand { get; }
 
+        public ICommand ToggleSeizureCaptureModeCommand { get; }
+
         /// <summary>
         /// Constructs the ViewModel with injected Model dependencies.
         /// Initialisation order matters: _seizureCaptureService must be set
@@ -279,7 +313,8 @@ namespace SzMVC.ViewModels
             _acqReader = acqReader ?? throw new ArgumentNullException(nameof(acqReader));
             _playback = playback ?? throw new ArgumentNullException(nameof(playback));
             _playback.SetScreenChangeDelay(ScreenChangeDelaySeconds);
-            _playback.StepSeconds = WindowSecondsSetting / 2;
+            _playback.StepSeconds = Math.Max(1, WindowSecondsSetting);
+            _playback.SetWindowSeconds(WindowSecondsSetting);
 
             // Service depends on _acqReader — initialise before commands.
             _seizureCaptureService = new SeizureCaptureService(_acqReader);
@@ -288,17 +323,14 @@ namespace SzMVC.ViewModels
             SkipBackwardCommand = new RelayCommand(SkipBackward);
             SkipForwardCommand = new RelayCommand(SkipForward);
             TogglePlaybackCommand = new RelayCommand(TogglePlayback);
-            CapturePointCommand = new RelayCommand<SeizureCapturePoint>(CapturePoint, _ => !IsPlaying && !_isSaving);
+            CapturePointCommand = new RelayCommand<SeizureCapturePoint>(CapturePoint, CanAcceptPlotClick);
+            ToggleSeizureCaptureModeCommand = new RelayCommand(ToggleSeizureCaptureMode);
 
             // Subscribe to the shared playback clock.
             // Update _sliderValue directly (bypassing the setter's Seek call)
             // because the clock is already at the correct position.
-            _playback.Tick += (_, second) =>
-            {
-                _sliderValue = second;
-                OnPropertyChanged(nameof(SliderValue));
-                RenderAtSecond(second);
-            };
+            _playback.Tick += (_, second) => SyncPlaybackTick(second);
+            _playback.Seeked += (_, second) => SyncPlaybackSeek(second);
 
             ToggleSpeedCommand = new RelayCommand(ToggleSpeed);
 
@@ -306,6 +338,13 @@ namespace SzMVC.ViewModels
             {
                 OnPropertyChanged(nameof(IsFastMode));
                 OnPropertyChanged(nameof(SpeedText));
+                OnPropertyChanged(nameof(PlaybackMarkerDurationSeconds));
+            };
+
+            _playback.PlaybackStateChanged += (_, __) =>
+            {
+                IsPlaying = _playback.IsPlaying;
+                CommandManager.InvalidateRequerySuggested();
             };
         }
 
@@ -320,12 +359,12 @@ namespace SzMVC.ViewModels
 
             _playback.SetDuration(_acqReader.durationSeconds);
 
-            // The slider maximum is the last valid start position, not the
-            // full duration: if the recording is 600 s and the window is 60 s,
-            // the maximum is 540 so the last window is always a full 60 s.
             SliderMaximum = Math.Max(0, _acqReader.durationSeconds - WindowSecondsSetting);
-            SliderValue = 0;
+            PlaybackSecond = 0;
 
+            LoadSavedSelectionsFromDisk();
+
+            SliderValue = 0;
             RenderAtSecond(0);
         }
 
@@ -354,6 +393,163 @@ namespace SzMVC.ViewModels
             CommandManager.InvalidateRequerySuggested();
         }
 
+        private bool CanAcceptPlotClick(SeizureCapturePoint _)
+        {
+            if (_isSaving)
+                return false;
+
+            // With seizure capture OFF, an EEG click means "seek/play video here".
+            // That must remain available while video is already playing.
+            if (!IsSeizureCaptureMode)
+                return true;
+
+            // With seizure capture ON, keep the existing safety behavior:
+            // do not mark seizure start/end while playback is running.
+            return !IsPlaying;
+        }
+
+        private void SyncPlaybackTick(int second)
+        {
+            PlaybackSecond = second;
+
+            int windowStart = GetWindowStartForPlaybackSecond(second);
+
+            if (windowStart != StartSecond)
+                RenderAtSecond(windowStart);
+
+            UpdateSliderValueWithoutSeeking(windowStart);
+        }
+
+        private void SyncPlaybackSeek(int second)
+        {
+            PlaybackSecond = second;
+
+            if (_acqReader.durationSeconds <= 0 || WindowSecondsSetting <= 0)
+                return;
+
+            int visibleLength = Math.Max(1, WindowSecondsValue > 0 ? WindowSecondsValue : WindowSecondsSetting);
+            int visibleEnd = StartSecond + visibleLength;
+
+            // Seeking within the visible window should only move the green marker.
+            // Seeking outside the visible window should load the containing window.
+            if (second < StartSecond || second >= visibleEnd)
+            {
+                int seekWindowStart = GetSeekWindowStart(second);
+                RenderAtSecond(seekWindowStart);
+                UpdateSliderValueWithoutSeeking(seekWindowStart);
+            }
+        }
+
+        private void LoadSavedSelectionsFromDisk()
+        {
+            _savedSelections.Clear();
+
+            IReadOnlyList<SeizureCaptureService.ExistingSeizureRecord> existingSeizures =
+                _seizureCaptureService.LoadExistingSeizures();
+
+            int skippedCount = 0;
+
+            foreach (SeizureCaptureService.ExistingSeizureRecord record in existingSeizures)
+            {
+                int channelIndex = FindChannelIndexByAnimalId(record.AnimalId);
+
+                if (channelIndex < 0)
+                {
+                    skippedCount++;
+                    continue;
+                }
+
+                _savedSelections.Add(
+                    new SavedSeizureSelection(
+                        channelIndex,
+                        record.StartSecond,
+                        record.EndSecond));
+            }
+
+            SavedSelections = _savedSelections.ToArray();
+
+            if (_savedSelections.Count > 0 && skippedCount == 0)
+            {
+                CaptureStatus =
+                    $"Loaded {_savedSelections.Count} previously marked seizure(s). " +
+                    "Seizure capture off. Click EEG signal to jump video.";
+            }
+            else if (_savedSelections.Count > 0)
+            {
+                CaptureStatus =
+                    $"Loaded {_savedSelections.Count} previously marked seizure(s). " +
+                    $"Skipped {skippedCount} seizure(s) because their animal ID did not match a current channel label.";
+            }
+            else
+            {
+                CaptureStatus =
+                    "No previous seizure selections found. " +
+                    "Seizure capture off. Click EEG signal to jump video.";
+            }
+        }
+
+        private int FindChannelIndexByAnimalId(string animalId)
+        {
+            if (string.IsNullOrWhiteSpace(animalId))
+                return -1;
+
+            IReadOnlyList<string> labels = _acqReader.channelLabels;
+
+            for (int i = 0; i < labels.Count; i++)
+            {
+                string label = EegLabel.Resolve(labels, i);
+
+                if (string.Equals(label, animalId, StringComparison.OrdinalIgnoreCase))
+                    return i;
+            }
+
+            return -1;
+        }
+
+        private int GetWindowStartForPlaybackSecond(int playbackSecond)
+        {
+            if (WindowSecondsSetting <= 0)
+                return 0;
+
+            int currentWindowStart = StartSecond;
+            int visibleLength = Math.Max(1, WindowSecondsValue > 0 ? WindowSecondsValue : WindowSecondsSetting);
+            int currentWindowEnd = currentWindowStart + visibleLength;
+
+            if (playbackSecond >= currentWindowEnd)
+            {
+                int windowsAhead = Math.Max(1, (playbackSecond - currentWindowStart) / WindowSecondsSetting);
+                return ClampWindowStart(currentWindowStart + windowsAhead * WindowSecondsSetting);
+            }
+
+            if (playbackSecond < currentWindowStart)
+                return GetSeekWindowStart(playbackSecond);
+
+            return ClampWindowStart(currentWindowStart);
+        }
+
+        private int GetSeekWindowStart(int second)
+        {
+            if (WindowSecondsSetting <= 0)
+                return 0;
+
+            int blockStart = (Math.Max(0, second) / WindowSecondsSetting) * WindowSecondsSetting;
+            return ClampWindowStart(blockStart);
+        }
+
+        private int ClampWindowStart(int startSecond)
+            => Math.Max(0, Math.Min(startSecond, SliderMaximum));
+
+        private void UpdateSliderValueWithoutSeeking(int startSecond)
+        {
+            int clamped = ClampWindowStart(startSecond);
+
+            if (_sliderValue == clamped)
+                return;
+
+            _sliderValue = clamped;
+            OnPropertyChanged(nameof(SliderValue));
+        }
+
         /// <summary>
         /// Seizure capture state machine — called on every canvas click.
         ///
@@ -364,6 +560,12 @@ namespace SzMVC.ViewModels
         /// </summary>
         private async void CapturePoint(SeizureCapturePoint point)
         {
+            if (!IsSeizureCaptureMode)
+            {
+                JumpToVideoPoint(point.Second);
+                return;
+            }
+
             if (IsPlaying)
             {
                 _pendingCaptureStart = null;
@@ -426,7 +628,14 @@ namespace SzMVC.ViewModels
                 _savedSelections.Add(new SavedSeizureSelection(start.ChannelIndex, trueStart, trueEnd));
                 SavedSelections = _savedSelections.ToArray();
 
-                CaptureStatus = $"Saved: {savedPath}";
+                // A completed seizure selection should be a one-shot action.
+                // Seizures are rare, so automatically leave capture mode after a successful save.
+                IsSeizureCaptureMode = false;
+                _pendingCaptureStart = null;
+
+                CaptureStatus =
+                    $"Saved: {savedPath}\n" +
+                    "Seizure capture off. Click EEG signal to jump video.";
             }
             catch (Exception ex)
             {
@@ -460,9 +669,8 @@ namespace SzMVC.ViewModels
         {
             if (_acqReader.durationSeconds <= 0) return;
 
-            // At the end of the recording there may be fewer than WindowSeconds
-            // seconds remaining. Read only what is available; minimum 1 second
-            // to avoid a zero-length read.
+            startSecond = ClampWindowStart(startSecond);
+
             int available = Math.Max(1, _acqReader.durationSeconds - startSecond);
             int secondsToRead = Math.Min(WindowSecondsSetting, available);
 
@@ -479,6 +687,49 @@ namespace SzMVC.ViewModels
 
             OnPropertyChanged(nameof(IsFastMode));
             OnPropertyChanged(nameof(SpeedText));
+            OnPropertyChanged(nameof(PlaybackMarkerDurationSeconds));
+        }
+
+        private void ToggleSeizureCaptureMode()
+        {
+            IsSeizureCaptureMode = !IsSeizureCaptureMode;
+
+            if (!IsSeizureCaptureMode)
+            {
+                _pendingCaptureStart = null;
+                ClearSelection();
+                CaptureStatus = "Seizure capture off. Click EEG signal to jump video.";
+            }
+            else
+            {
+                CaptureStatus = "Seizure capture on. Click a channel to mark seizure start.";
+            }
+        }
+
+        private void JumpToVideoPoint(int second)
+        {
+            _pendingCaptureStart = null;
+            ClearSelection();
+
+            // A plot click with seizure capture OFF is an absolute seek.
+            // Keep the current EEG window if the clicked second is inside it;
+            // SyncPlaybackSeek will only reload the EEG when the seek is outside
+            // the visible range.
+            _playback.SetRealTimeMode();
+            _playback.Seek(second);
+
+            if (!_playback.IsPlaying)
+                _playback.Play();
+
+            IsPlaying = _playback.IsPlaying;
+
+            CaptureStatus = $"Video jumped to {second}s.";
+
+            OnPropertyChanged(nameof(IsFastMode));
+            OnPropertyChanged(nameof(SpeedText));
+            OnPropertyChanged(nameof(PlaybackMarkerDurationSeconds));
+
+            CommandManager.InvalidateRequerySuggested();
         }
     }
 }
