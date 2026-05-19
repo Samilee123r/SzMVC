@@ -27,6 +27,8 @@
                 SelectionStartSecond="{Binding SelectionStartSecond}"
                 SelectionEndSecond="{Binding SelectionEndSecond}"
                 SelectionChannelIndex="{Binding SelectionChannelIndex}"
+                HighlightedChannelIndex="{Binding HighlightedChannelIndex}"
+                ChannelZoomFactors="{Binding ChannelZoomFactors}"
                 CapturePointCommand="{Binding CapturePointCommand}"
                 SavedSelections="{Binding SavedSelections}"
                 PlaybackMarkerRunning="{Binding PlaybackMarkerRunning}"
@@ -49,7 +51,7 @@
                     HorizontalAlignment="Center"
                     VerticalAlignment="Center"
                     Margin="20,0,20,20">
-            
+
             <Button Content="{Binding SeizureCaptureModeText}"
                     Command="{Binding ToggleSeizureCaptureModeCommand}"
                     Width="170"
@@ -79,41 +81,6 @@
                     Width="140"
                     Height="35"/>
 
-            <TextBlock Text="Pause between screens:"
-                       VerticalAlignment="Center"
-                       Margin="30,0,6,0" />
-
-            <ComboBox Width="80"
-                      VerticalAlignment="Center"
-                      SelectedValue="{Binding ScreenChangeDelaySeconds, Mode=TwoWay}"
-                      SelectedValuePath="Content">
-                <ComboBoxItem Content="1" />
-                <ComboBoxItem Content="2" />
-                <ComboBoxItem Content="3" />
-                <ComboBoxItem Content="4" />
-                <ComboBoxItem Content="5" />
-            </ComboBox>
-
-            <TextBlock Text="sec"
-                       VerticalAlignment="Center"
-                       Margin="6,0,20,0" />
-
-            <TextBlock Text="Window size:"
-                       VerticalAlignment="Center"
-                       Margin="10,0,6,0" />
-
-            <ComboBox Width="80"
-                      VerticalAlignment="Center"
-                      SelectedValue="{Binding WindowSecondsSetting, Mode=TwoWay}"
-                      SelectedValuePath="Content">
-                <ComboBoxItem Content="30" />
-                <ComboBoxItem Content="60" />
-                <ComboBoxItem Content="90" />
-            </ComboBox>
-
-            <TextBlock Text="sec"
-                       VerticalAlignment="Center"
-                       Margin="6,0,0,0" />
 
         </StackPanel>
     </Grid>

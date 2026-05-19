@@ -17,6 +17,8 @@
 using System;
 using System.Linq;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Input;
 using SzMVC.Models;
 
@@ -45,6 +47,52 @@ namespace SzMVC.ViewModels
         private bool _isSeizureCaptureMode;
 
         private int _screenChangeDelaySeconds = 2;
+
+        private readonly object _acqReadLock = new();
+        private readonly Dictionary<int, RenderedEegWindow> _renderCache = new();
+        private int _renderRequestVersion;
+        private int? _pendingRenderStartSecond;
+        private CancellationTokenSource? _renderDebounceCts;
+
+        private const int MaxCachedWindows = 8;
+
+        private sealed class RenderedEegWindow
+        {
+            public int StartSecond { get; }
+            public int WindowSeconds { get; }
+            public int SampleRate { get; }
+            public string[] ChannelLabels { get; }
+            public int[][] ChannelData { get; }
+
+            public RenderedEegWindow(
+                int startSecond,
+                int windowSeconds,
+                int sampleRate,
+                string[] channelLabels,
+                int[][] channelData)
+            {
+                StartSecond = startSecond;
+                WindowSeconds = windowSeconds;
+                SampleRate = sampleRate;
+                ChannelLabels = channelLabels;
+                ChannelData = channelData;
+            }
+        }
+
+        public sealed class SeizureDetails
+        {
+            public string SeizureType { get; }
+            public string Notes { get; }
+
+            public SeizureDetails(string seizureType, string notes)
+            {
+                SeizureType = seizureType ?? string.Empty;
+                Notes = notes ?? string.Empty;
+            }
+        }
+
+        public event Action<int, int>? VideoPointRequested;
+        public event Func<SeizureDetails?>? SeizureDetailsRequested;
 
         private readonly List<SavedSeizureSelection> _savedSelections = new();
 
@@ -129,7 +177,7 @@ namespace SzMVC.ViewModels
             get => _isPlaying;
             private set
             {
-                if(SetProperty(ref _isPlaying, value))
+                if (SetProperty(ref _isPlaying, value))
                 {
                     OnPropertyChanged(nameof(PlaybackMarkerRunning));
                 }
@@ -234,6 +282,30 @@ namespace SzMVC.ViewModels
             private set => SetProperty(ref _selectionChannelIndex, value);
         }
 
+        private int? _highlightedChannelIndex;
+        /// <summary>
+        /// Zero-based channel row currently selected by the user.
+        /// This is separate from the seizure start/end selection so normal video
+        /// channel selection can be highlighted without drawing a seizure box.
+        /// </summary>
+        public int? HighlightedChannelIndex
+        {
+            get => _highlightedChannelIndex;
+            private set => SetProperty(ref _highlightedChannelIndex, value);
+        }
+
+        private double[] _channelZoomFactors = CreateDefaultChannelZoomFactors();
+        /// <summary>
+        /// Per-channel display zoom factors. Index 0 controls channel 1.
+        /// These values only affect EEGPlot rendering; they do not modify raw data
+        /// or saved seizure files.
+        /// </summary>
+        public double[] ChannelZoomFactors
+        {
+            get => _channelZoomFactors;
+            private set => SetProperty(ref _channelZoomFactors, value);
+        }
+
         public bool IsSeizureCaptureMode
         {
             get => _isSeizureCaptureMode;
@@ -249,7 +321,7 @@ namespace SzMVC.ViewModels
             get => _screenChangeDelaySeconds;
             set
             {
-                if(SetProperty(ref _screenChangeDelaySeconds, Math.Max(1, value)))
+                if (SetProperty(ref _screenChangeDelaySeconds, Math.Max(1, value)))
                 {
                     _playback.SetScreenChangeDelay(_screenChangeDelaySeconds);
                     OnPropertyChanged(nameof(PlaybackMarkerDurationSeconds));
@@ -266,11 +338,12 @@ namespace SzMVC.ViewModels
 
                 if (SetProperty(ref _windowSecondsSetting, newValue))
                 {
-                    _playback.StepSeconds = Math.Max(1, WindowSecondsSetting);   // was /2 — fix to full window
-                    _playback.SetWindowSeconds(WindowSecondsSetting);            // ADD THIS
+                    _playback.StepSeconds = Math.Max(1, WindowSecondsSetting);
+                    _playback.SetWindowSeconds(WindowSecondsSetting);
+                    ClearRenderCache();
 
                     SliderMaximum = Math.Max(0, _acqReader.durationSeconds - WindowSecondsSetting);
-                    OnPropertyChanged(nameof(PlaybackMarkerDurationSeconds));    // ADD THIS
+                    OnPropertyChanged(nameof(PlaybackMarkerDurationSeconds));
 
                     if (SliderValue > SliderMaximum)
                         SliderValue = SliderMaximum;
@@ -324,7 +397,9 @@ namespace SzMVC.ViewModels
             SkipForwardCommand = new RelayCommand(SkipForward);
             TogglePlaybackCommand = new RelayCommand(TogglePlayback);
             CapturePointCommand = new RelayCommand<SeizureCapturePoint>(CapturePoint, CanAcceptPlotClick);
-            ToggleSeizureCaptureModeCommand = new RelayCommand(ToggleSeizureCaptureMode);
+            ToggleSeizureCaptureModeCommand = new RelayCommand(
+                ToggleSeizureCaptureMode,
+                CanToggleSeizureCaptureMode);
 
             // Subscribe to the shared playback clock.
             // Update _sliderValue directly (bypassing the setter's Seek call)
@@ -344,6 +419,19 @@ namespace SzMVC.ViewModels
             _playback.PlaybackStateChanged += (_, __) =>
             {
                 IsPlaying = _playback.IsPlaying;
+
+                if (IsPlaying)
+                {
+                    IsSeizureCaptureMode = false;
+                    _pendingCaptureStart = null;
+                    ClearSelection();
+
+                    // Do not clear HighlightedChannelIndex here. A normal video
+                    // channel click can start playback from paused, and the
+                    // selected channel should remain highlighted in that case.
+                    CaptureStatus = "Playback is running. Pause before marking a seizure.";
+                }
+
                 CommandManager.InvalidateRequerySuggested();
             };
         }
@@ -358,6 +446,7 @@ namespace SzMVC.ViewModels
             _acqReader.open(acqPath);
 
             _playback.SetDuration(_acqReader.durationSeconds);
+            ClearRenderCache();
 
             SliderMaximum = Math.Max(0, _acqReader.durationSeconds - WindowSecondsSetting);
             PlaybackSecond = 0;
@@ -386,8 +475,14 @@ namespace SzMVC.ViewModels
 
             if (IsPlaying)
             {
+                bool hadPendingCapture = _pendingCaptureStart != null;
+
                 _pendingCaptureStart = null;
                 ClearSelection();
+
+                if (hadPendingCapture)
+                    ClearHighlightedChannel();
+
                 CaptureStatus = "Playback is running. Pause before marking a seizure.";
             }
             CommandManager.InvalidateRequerySuggested();
@@ -562,7 +657,7 @@ namespace SzMVC.ViewModels
         {
             if (!IsSeizureCaptureMode)
             {
-                JumpToVideoPoint(point.Second);
+                JumpToVideoPoint(point.ChannelIndex, point.Second);
                 return;
             }
 
@@ -582,6 +677,7 @@ namespace SzMVC.ViewModels
                 SelectionStartSecond = point.Second;
                 SelectionEndSecond = null;
                 SelectionChannelIndex = point.ChannelIndex;
+                HighlightedChannelIndex = point.ChannelIndex;
 
                 string label = EegLabel.Resolve(ChannelLabels, point.ChannelIndex);
                 CaptureStatus =
@@ -595,20 +691,33 @@ namespace SzMVC.ViewModels
             {
                 _pendingCaptureStart = null;
                 ClearSelection();
+                ClearHighlightedChannel();
                 CaptureStatus =
                     "Second click was on a different channel — selection cancelled. " +
                     "Click the seizure start again.";
                 return;
             }
 
-            // ── Second click on same channel — show full box then save ────────
+            // ── Second click on same channel — show full box, collect details, then save ────────
             SelectionEndSecond = point.Second;
 
-            // Capture start and null the field BEFORE the await.
-            // Any click that arrives during the disk write will see null and
-            // start a fresh first-click cycle instead of firing a second save.
+            // Capture start and null the field before opening the details window.
+            // Any later click starts a fresh first-click cycle instead of firing
+            // a duplicate save.
             SeizureCapturePoint start = _pendingCaptureStart;
             _pendingCaptureStart = null;
+
+            SeizureDetails? details = SeizureDetailsRequested?.Invoke();
+
+            if (details == null)
+            {
+                ClearSelection();
+                ClearHighlightedChannel();
+                CaptureStatus =
+                    "Seizure details were cancelled. " +
+                    "Seizure capture is still on. Click a channel to mark seizure start.";
+                return;
+            }
 
             _isSaving = true;
             CommandManager.InvalidateRequerySuggested();
@@ -620,7 +729,9 @@ namespace SzMVC.ViewModels
                 string savedPath = await _seizureCaptureService.SaveSeizureAsync(
                     start.ChannelIndex,
                     start.Second,
-                    point.Second);
+                    point.Second,
+                    details.SeizureType,
+                    details.Notes);
 
                 // Record the confirmed selection so EEGPlot can redraw it.
                 int trueStart = Math.Min(start.Second, point.Second);
@@ -632,6 +743,7 @@ namespace SzMVC.ViewModels
                 // Seizures are rare, so automatically leave capture mode after a successful save.
                 IsSeizureCaptureMode = false;
                 _pendingCaptureStart = null;
+                ClearHighlightedChannel();
 
                 CaptureStatus =
                     $"Saved: {savedPath}\n" +
@@ -657,15 +769,52 @@ namespace SzMVC.ViewModels
             SelectionChannelIndex = null;
         }
 
+        private void ClearHighlightedChannel()
+        {
+            HighlightedChannelIndex = null;
+        }
+
+        public void SetChannelZoomFactors(double[]? zoomFactors)
+        {
+            if (zoomFactors == null || zoomFactors.Length == 0)
+            {
+                ChannelZoomFactors = CreateDefaultChannelZoomFactors();
+                return;
+            }
+
+            double[] sanitized = new double[zoomFactors.Length];
+
+            for (int i = 0; i < zoomFactors.Length; i++)
+                sanitized[i] = ClampZoomFactor(zoomFactors[i]);
+
+            ChannelZoomFactors = sanitized;
+        }
+
+        private static double[] CreateDefaultChannelZoomFactors()
+        {
+            double[] factors = new double[12];
+
+            for (int i = 0; i < factors.Length; i++)
+                factors[i] = 1.0;
+
+            return factors;
+        }
+
+        private static double ClampZoomFactor(double value)
+        {
+            if (double.IsNaN(value) || double.IsInfinity(value))
+                return 1.0;
+
+            return Math.Max(0.25, Math.Min(4.0, value));
+        }
+
 
         /// <summary>
-        /// Reads a window of EEG data starting at startSecond and pushes it
-        /// to all bound EEGPlot properties.
-        ///
-        /// This is the single render path — every navigation action (skip,
-        /// seek, tick) routes through here.
+        /// Queues a render of one EEG window. The ACQ disk read runs on a
+        /// background thread so button clicks, slider changes, and playback
+        /// state changes do not freeze the WPF UI thread.
         /// </summary>
-        private void RenderAtSecond(int startSecond)
+        private async void RenderAtSecond(int startSecond)
         {
             if (_acqReader.durationSeconds <= 0) return;
 
@@ -674,20 +823,163 @@ namespace SzMVC.ViewModels
             int available = Math.Max(1, _acqReader.durationSeconds - startSecond);
             int secondsToRead = Math.Min(WindowSecondsSetting, available);
 
-            ChannelData = _acqReader.readChannels(startSecond, secondsToRead);
-            ChannelLabels = _acqReader.channelLabels.ToArray();
-            SampleRate = _acqReader.sampleRate;
-            StartSecond = startSecond;
-            WindowSecondsValue = secondsToRead;
+            if (_pendingRenderStartSecond == startSecond)
+                return;
+
+            _pendingRenderStartSecond = startSecond;
+
+            int requestVersion = ++_renderRequestVersion;
+
+            _renderDebounceCts?.Cancel();
+
+            CancellationTokenSource cts = new CancellationTokenSource();
+            _renderDebounceCts = cts;
+
+            try
+            {
+                // Coalesce rapid interactions, especially slider drags and repeated
+                // skip clicks, into the final requested window.
+                await Task.Delay(35, cts.Token);
+
+                if (!TryGetCachedWindow(startSecond, secondsToRead, out RenderedEegWindow? renderedWindow))
+                {
+                    renderedWindow = await Task.Run(() =>
+                    {
+                        cts.Token.ThrowIfCancellationRequested();
+
+                        // AcqReader owns one FileStream/BinaryReader pair. Protect it
+                        // because background renders and seizure saves can both read.
+                        lock (_acqReadLock)
+                        {
+                            cts.Token.ThrowIfCancellationRequested();
+
+                            int[][] data = _acqReader.readChannels(startSecond, secondsToRead);
+                            string[] labels = _acqReader.channelLabels.ToArray();
+                            int sampleRate = _acqReader.sampleRate;
+
+                            return new RenderedEegWindow(
+                                startSecond,
+                                secondsToRead,
+                                sampleRate,
+                                labels,
+                                data);
+                        }
+                    }, cts.Token);
+
+                    StoreCachedWindow(renderedWindow);
+                }
+
+                if (renderedWindow == null)
+                    return;
+
+                if (cts.Token.IsCancellationRequested || requestVersion != _renderRequestVersion)
+                    return;
+
+                ApplyRenderedWindow(renderedWindow);
+            }
+            catch (OperationCanceledException)
+            {
+                // A newer render request replaced this one. Ignore it.
+            }
+            catch (Exception ex)
+            {
+                if (requestVersion == _renderRequestVersion)
+                    CaptureStatus = $"Could not read EEG window: {ex.Message}";
+            }
+            finally
+            {
+                if (ReferenceEquals(_renderDebounceCts, cts))
+                    _renderDebounceCts = null;
+
+                if (_pendingRenderStartSecond == startSecond)
+                    _pendingRenderStartSecond = null;
+
+                cts.Dispose();
+            }
+        }
+
+        private bool TryGetCachedWindow(
+            int startSecond,
+            int secondsToRead,
+            out RenderedEegWindow? renderedWindow)
+        {
+            if (_renderCache.TryGetValue(startSecond, out renderedWindow) &&
+                renderedWindow.WindowSeconds == secondsToRead)
+            {
+                return true;
+            }
+
+            renderedWindow = null;
+            return false;
+        }
+
+        private void StoreCachedWindow(RenderedEegWindow renderedWindow)
+        {
+            _renderCache[renderedWindow.StartSecond] = renderedWindow;
+
+            if (_renderCache.Count <= MaxCachedWindows)
+                return;
+
+            foreach (int key in _renderCache.Keys.ToArray())
+            {
+                if (key == renderedWindow.StartSecond)
+                    continue;
+
+                _renderCache.Remove(key);
+
+                if (_renderCache.Count <= MaxCachedWindows)
+                    break;
+            }
+        }
+
+        private void ClearRenderCache()
+        {
+            _renderCache.Clear();
+            _pendingRenderStartSecond = null;
+            _renderDebounceCts?.Cancel();
+        }
+
+        private void ApplyRenderedWindow(RenderedEegWindow renderedWindow)
+        {
+            StartSecond = renderedWindow.StartSecond;
+            WindowSecondsValue = renderedWindow.WindowSeconds;
+            SampleRate = renderedWindow.SampleRate;
+            ChannelLabels = renderedWindow.ChannelLabels;
+            ChannelData = renderedWindow.ChannelData;
         }
 
         private void ToggleSpeed()
         {
             _playback.ToggleSpeed();
 
+            if (_playback.IsFastMode)
+            {
+                // Fast play is a screen-scanning mode, not a channel-specific
+                // video review mode. Clear any selected-channel highlight and
+                // cancel any in-progress seizure first-click selection.
+                _pendingCaptureStart = null;
+                ClearSelection();
+                ClearHighlightedChannel();
+
+                // If the user presses Fast Play while paused, immediately start
+                // the shared clock using the current fast-play settings.
+                if (!_playback.IsPlaying)
+                    _playback.Play();
+
+                IsPlaying = _playback.IsPlaying;
+                CaptureStatus = "Fast play running. Pause before marking a seizure.";
+            }
+
             OnPropertyChanged(nameof(IsFastMode));
             OnPropertyChanged(nameof(SpeedText));
             OnPropertyChanged(nameof(PlaybackMarkerDurationSeconds));
+            CommandManager.InvalidateRequerySuggested();
+        }
+
+
+        private bool CanToggleSeizureCaptureMode()
+        {
+            return !IsPlaying && !_isSaving;
         }
 
         private void ToggleSeizureCaptureMode()
@@ -698,6 +990,7 @@ namespace SzMVC.ViewModels
             {
                 _pendingCaptureStart = null;
                 ClearSelection();
+                ClearHighlightedChannel();
                 CaptureStatus = "Seizure capture off. Click EEG signal to jump video.";
             }
             else
@@ -706,16 +999,18 @@ namespace SzMVC.ViewModels
             }
         }
 
-        private void JumpToVideoPoint(int second)
+        private void JumpToVideoPoint(int channelIndex, int second)
         {
             _pendingCaptureStart = null;
             ClearSelection();
 
-            // A plot click with seizure capture OFF is an absolute seek.
-            // Keep the current EEG window if the clicked second is inside it;
-            // SyncPlaybackSeek will only reload the EEG when the seek is outside
-            // the visible range.
+            // A plot click with seizure capture OFF selects both a channel-specific
+            // video sequence and an absolute recording second.
             _playback.SetRealTimeMode();
+
+            // Fire before Seek so the video VM knows which channel to use when the
+            // shared PlaybackService raises its Seeked event.
+            VideoPointRequested?.Invoke(channelIndex, second);
             _playback.Seek(second);
 
             if (!_playback.IsPlaying)
@@ -723,7 +1018,13 @@ namespace SzMVC.ViewModels
 
             IsPlaying = _playback.IsPlaying;
 
-            CaptureStatus = $"Video jumped to {second}s.";
+            // Set this after Play(). On the first channel click after app startup,
+            // Play() raises PlaybackStateChanged. Setting the highlight here keeps
+            // the selected channel highlighted after playback starts.
+            HighlightedChannelIndex = channelIndex;
+
+            string label = EegLabel.Resolve(ChannelLabels, channelIndex);
+            CaptureStatus = $"Video jumped to channel {channelIndex + 1} ({label}) at {second}s.";
 
             OnPropertyChanged(nameof(IsFastMode));
             OnPropertyChanged(nameof(SpeedText));

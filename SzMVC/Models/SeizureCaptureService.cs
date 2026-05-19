@@ -8,6 +8,9 @@ namespace SzMVC.Models
 {
     public sealed class SeizureCaptureService
     {
+        private const string SummaryHeader =
+            "File\tAnimal ID\tSeizure Number\tStart Second\tEnd Second\tDuration Seconds\tSeizure Type\tNotes\tSnippet File";
+
         private readonly AcqReader _acqReader;
 
         /// <summary>
@@ -36,7 +39,12 @@ namespace SzMVC.Models
             _acqReader = acqReader ?? throw new ArgumentNullException(nameof(acqReader));
         }
 
-        public async Task<string> SaveSeizureAsync(int channelIndex, int startSecond, int endSecond)
+        public async Task<string> SaveSeizureAsync(
+            int channelIndex,
+            int startSecond,
+            int endSecond,
+            string seizureType,
+            string notes)
         {
             if (!_acqReader.isOpen)
                 throw new InvalidOperationException("No ACQ file is open.");
@@ -47,6 +55,12 @@ namespace SzMVC.Models
 
             if (lengthSeconds <= 0)
                 throw new InvalidOperationException("Seizure length must be greater than 0 seconds.");
+
+            string normalizedSeizureType = NormalizeSingleLine(seizureType);
+            string normalizedNotes = NormalizeSingleLine(notes);
+
+            if (string.IsNullOrWhiteSpace(normalizedSeizureType))
+                throw new InvalidOperationException("A seizure type must be selected before saving.");
 
             string acqFolder = Path.GetDirectoryName(_acqReader.filePath) ?? "";
             string seizureFolder = Path.Combine(acqFolder, "Seizure");
@@ -69,7 +83,9 @@ namespace SzMVC.Models
                 seizureNumber,
                 trueStart,
                 trueEnd,
-                lengthSeconds);
+                lengthSeconds,
+                normalizedSeizureType,
+                normalizedNotes);
 
             await AppendSummaryFileAsync(
                 summaryPath,
@@ -79,6 +95,8 @@ namespace SzMVC.Models
                 trueStart,
                 trueEnd,
                 lengthSeconds,
+                normalizedSeizureType,
+                normalizedNotes,
                 snippetFileName);
 
             return snippetPath;
@@ -161,7 +179,9 @@ namespace SzMVC.Models
             int seizureNumber,
             int startSecond,
             int endSecond,
-            int durationSeconds)
+            int durationSeconds,
+            string seizureType,
+            string notes)
         {
             await using StreamWriter writer = new StreamWriter(snippetPath, append: false);
 
@@ -171,6 +191,8 @@ namespace SzMVC.Models
             await writer.WriteLineAsync($"Start Second: {startSecond}");
             await writer.WriteLineAsync($"End Second: {endSecond}");
             await writer.WriteLineAsync($"Duration Seconds: {durationSeconds}");
+            await writer.WriteLineAsync($"Seizure Type: {seizureType}");
+            await writer.WriteLineAsync($"Notes: {notes}");
         }
 
         private static async Task AppendSummaryFileAsync(
@@ -181,20 +203,57 @@ namespace SzMVC.Models
             int startSecond,
             int endSecond,
             int durationSeconds,
+            string seizureType,
+            string notes,
             string snippetFileName)
         {
             bool summaryExists = File.Exists(summaryPath);
 
+            if (summaryExists)
+                UpgradeSummaryHeaderIfNeeded(summaryPath);
+
             await using StreamWriter writer = new StreamWriter(summaryPath, append: true);
 
             if (!summaryExists)
-            {
-                await writer.WriteLineAsync(
-                    "File\tAnimal ID\tSeizure Number\tStart Second\tEnd Second\tDuration Seconds\tSnippet File");
-            }
+                await writer.WriteLineAsync(SummaryHeader);
 
             await writer.WriteLineAsync(
-                $"{baseFileName}\t{animalId}\t{seizureNumber}\t{startSecond}\t{endSecond}\t{durationSeconds}\t{snippetFileName}");
+                $"{baseFileName}\t{animalId}\t{seizureNumber}\t{startSecond}\t{endSecond}\t{durationSeconds}\t{seizureType}\t{notes}\t{snippetFileName}");
+        }
+
+        private static void UpgradeSummaryHeaderIfNeeded(string summaryPath)
+        {
+            string? firstLine = File.ReadLines(summaryPath).FirstOrDefault();
+
+            if (string.Equals(firstLine, SummaryHeader, StringComparison.Ordinal))
+                return;
+
+            string[] lines = File.ReadAllLines(summaryPath);
+
+            if (lines.Length == 0)
+            {
+                File.WriteAllText(summaryPath, SummaryHeader + Environment.NewLine);
+                return;
+            }
+
+            if (lines[0].IndexOf("Seizure Type", StringComparison.OrdinalIgnoreCase) >= 0)
+                return;
+
+            lines[0] = SummaryHeader;
+            File.WriteAllLines(summaryPath, lines);
+        }
+
+        private static string NormalizeSingleLine(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return string.Empty;
+
+            return value
+                .Replace("\r\n", " ")
+                .Replace('\r', ' ')
+                .Replace('\n', ' ')
+                .Replace('\t', ' ')
+                .Trim();
         }
 
         /// <summary>

@@ -54,17 +54,26 @@ namespace SzMVC.Views
         /// </summary>
         private const double AmplitudeScale = 0.45;
 
+        private static readonly System.Windows.Media.Brush SavedSelectionFill = CreateFrozenBrush(Color.FromArgb(50, 180, 0, 0));
+        private static readonly System.Windows.Media.Brush SavedSelectionStroke = CreateFrozenBrush(Color.FromArgb(200, 180, 0, 0));
+        private static readonly System.Windows.Media.Brush ActiveSelectionFill = CreateFrozenBrush(Color.FromArgb(60, 220, 50, 50));
+        private static readonly System.Windows.Media.Brush HighlightedChannelFill = CreateFrozenBrush(Color.FromArgb(24, 30, 144, 255));
+        private static readonly System.Windows.Media.Brush HighlightedChannelStroke = CreateFrozenBrush(Color.FromArgb(230, 30, 144, 255));
+
         /// <summary>
         /// True while a redraw is queued on the dispatcher but has not yet run.
         /// Prevents the five sequential DP changes from RenderAtSecond from each
         /// firing a full canvas rebuild — only the last-queued pass actually runs.
         /// </summary>
         private bool _redrawPending;
+        private bool _overlayRedrawPending;
+
+        private readonly List<UIElement> overlayElements = new();
 
         private readonly DispatcherTimer playbackMarkerTimer = new DispatcherTimer();
-        
+
         private DateTime markerStartTime;
-        
+
         private Line? playbackMarkerLine;
 
         private int markerAnchorSecond;
@@ -97,6 +106,11 @@ namespace SzMVC.Views
                 nameof(WindowSeconds), typeof(int), typeof(EEGPlot),
                 new PropertyMetadata(0, OnPlotDataChanged));
 
+        public static readonly DependencyProperty ChannelZoomFactorsProperty =
+            DependencyProperty.Register(
+                nameof(ChannelZoomFactors), typeof(double[]), typeof(EEGPlot),
+                new PropertyMetadata(Array.Empty<double>(), OnPlotDataChanged));
+
         /// <summary>
         /// Command the View calls when the user clicks the canvas.
         /// The ViewModel binds its CapturePointCommand here.
@@ -110,22 +124,27 @@ namespace SzMVC.Views
         public static readonly DependencyProperty SelectionStartSecondProperty =
             DependencyProperty.Register(
                 nameof(SelectionStartSecond), typeof(int?), typeof(EEGPlot),
-                new PropertyMetadata(null, OnPlotDataChanged));
+                new PropertyMetadata(null, OnOverlayDataChanged));
 
         public static readonly DependencyProperty SelectionEndSecondProperty =
             DependencyProperty.Register(
                 nameof(SelectionEndSecond), typeof(int?), typeof(EEGPlot),
-                new PropertyMetadata(null, OnPlotDataChanged));
+                new PropertyMetadata(null, OnOverlayDataChanged));
 
         public static readonly DependencyProperty SelectionChannelIndexProperty =
             DependencyProperty.Register(
                 nameof(SelectionChannelIndex), typeof(int?), typeof(EEGPlot),
-                new PropertyMetadata(null, OnPlotDataChanged));
+                new PropertyMetadata(null, OnOverlayDataChanged));
+
+        public static readonly DependencyProperty HighlightedChannelIndexProperty =
+            DependencyProperty.Register(
+                nameof(HighlightedChannelIndex), typeof(int?), typeof(EEGPlot),
+                new PropertyMetadata(null, OnOverlayDataChanged));
 
         public static readonly DependencyProperty SavedSelectionsProperty =
             DependencyProperty.Register(
                 nameof(SavedSelections), typeof(SavedSeizureSelection[]), typeof(EEGPlot),
-                new PropertyMetadata(null, OnPlotDataChanged));
+                new PropertyMetadata(null, OnOverlayDataChanged));
 
         public static readonly DependencyProperty PlaybackMarkerRunningProperty =
             DependencyProperty.Register(
@@ -198,6 +217,16 @@ namespace SzMVC.Views
         }
 
         /// <summary>
+        /// Per-channel display zoom factors. Index 0 controls channel 1.
+        /// Missing channels use 1.0x.
+        /// </summary>
+        public double[] ChannelZoomFactors
+        {
+            get => (double[])GetValue(ChannelZoomFactorsProperty);
+            set => SetValue(ChannelZoomFactorsProperty, value);
+        }
+
+        /// <summary>
         /// ViewModel command invoked on each canvas click.
         /// Receives a <see cref="SeizureCapturePoint"/> describing where the user clicked.
         /// </summary>
@@ -223,6 +252,12 @@ namespace SzMVC.Views
         {
             get => (int?)GetValue(SelectionChannelIndexProperty);
             set => SetValue(SelectionChannelIndexProperty, value);
+        }
+
+        public int? HighlightedChannelIndex
+        {
+            get => (int?)GetValue(HighlightedChannelIndexProperty);
+            set => SetValue(HighlightedChannelIndexProperty, value);
         }
 
         public bool PlaybackMarkerRunning
@@ -325,6 +360,67 @@ namespace SzMVC.Views
         private static void OnPlotDataChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
             => ((EEGPlot)d).ScheduleRedraw();
 
+        private static void OnOverlayDataChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+            => ((EEGPlot)d).ScheduleOverlayRedraw();
+
+        private static System.Windows.Media.Brush CreateFrozenBrush(Color color)
+        {
+            SolidColorBrush brush = new SolidColorBrush(color);
+            brush.Freeze();
+            return brush;
+        }
+
+        private void ScheduleOverlayRedraw()
+        {
+            if (_redrawPending || _overlayRedrawPending) return;
+
+            _overlayRedrawPending = true;
+            Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
+            {
+                _overlayRedrawPending = false;
+
+                if (_redrawPending)
+                    return;
+
+                RedrawOverlayOnly();
+            }));
+        }
+
+        private void RedrawOverlayOnly()
+        {
+            int[][] data = ChannelData;
+            if (data == null || data.Length == 0) return;
+
+            double canvasWidth = PlotCanvas.ActualWidth;
+            double canvasHeight = PlotCanvas.ActualHeight;
+            double plotWidth = canvasWidth - LabelColumnWidth;
+
+            if (canvasWidth <= 0 || canvasHeight <= 0 || plotWidth <= 0) return;
+
+            RemoveOverlayElements();
+            DrawSelectionOverlay(canvasWidth, canvasHeight, plotWidth);
+
+            if (PlaybackMarkerRunning)
+            {
+                EnsurePlaybackMarkerLine();
+                UpdatePlaybackMarkerLine();
+            }
+        }
+
+        private void AddOverlayElement(UIElement element)
+        {
+            overlayElements.Add(element);
+            PlotCanvas.Children.Add(element);
+        }
+
+        private void RemoveOverlayElements()
+        {
+            foreach (UIElement element in overlayElements)
+                PlotCanvas.Children.Remove(element);
+
+            overlayElements.Clear();
+        }
+
         /// <summary>
         /// Clears and redraws the entire canvas.
         /// Returns early if there is no data or if the canvas has not been
@@ -333,6 +429,8 @@ namespace SzMVC.Views
         private void Redraw()
         {
             PlotCanvas.Children.Clear();
+            overlayElements.Clear();
+            playbackMarkerLine = null;
 
             int[][] data = ChannelData;
             if (data == null || data.Length == 0) return;
@@ -352,12 +450,12 @@ namespace SzMVC.Views
 
                 DrawRowDivider(rowTop, canvasWidth);
                 DrawChannelLabel(c, rowCenter);
-                DrawChannelTrace(data[c], rowCenter, rowHeight, plotWidth);
+                DrawChannelTrace(data[c], c, rowCenter, rowHeight, plotWidth);
             }
 
             DrawTimeAxis(canvasWidth, canvasHeight, plotWidth);
             DrawSelectionOverlay(canvasWidth, canvasHeight, plotWidth);
-            
+
             if (PlaybackMarkerRunning)
             {
                 playbackMarkerLine = null;
@@ -407,9 +505,13 @@ namespace SzMVC.Views
         /// WPF skips re-tessellation on frozen geometries and bypasses hit-testing
         /// overhead from the PointCollection change-notification system.
         /// </summary>
-        private void DrawChannelTrace(int[] samples, double rowCenter, double rowHeight, double plotWidth)
+        private void DrawChannelTrace(int[] samples, int channelIndex, double rowCenter, double rowHeight, double plotWidth)
         {
             if (samples == null || samples.Length == 0) return;
+
+            double zoomFactor = GetChannelZoomFactor(channelIndex);
+            double rowTop = rowCenter - rowHeight / 2.0;
+            double rowBottom = rowTop + rowHeight;
 
             int min = samples[0];
             int max = samples[0];
@@ -421,37 +523,92 @@ namespace SzMVC.Views
 
             int range = max - min;
             bool flat = range == 0;
-            double xStep = plotWidth / Math.Max(1, samples.Length - 1);
 
-            // First point starts the figure; all remaining points go into PolyLineTo.
-            double firstNormalised = flat ? 0.0 : (samples[0] - min) / (double)range - 0.5;
-            Point firstPoint = new Point(
-                LabelColumnWidth,
-                rowCenter - firstNormalised * rowHeight * AmplitudeScale);
-
-            List<Point> rest = new List<Point>(samples.Length - 1);
-            for (int i = 1; i < samples.Length; i++)
+            double ToY(int sample)
             {
-                double normalised = flat ? 0.0 : (samples[i] - min) / (double)range - 0.5;
-                rest.Add(new Point(
-                    LabelColumnWidth + i * xStep,
-                    rowCenter - normalised * rowHeight * AmplitudeScale));
+                double normalised = flat ? 0.0 : (sample - min) / (double)range - 0.5;
+                double y = rowCenter - normalised * rowHeight * AmplitudeScale * zoomFactor;
+
+                // Keep high zoom values from spilling into neighboring channel rows.
+                return Math.Max(rowTop + 1, Math.Min(rowBottom - 1, y));
             }
+
+            int visibleColumns = Math.Max(2, (int)Math.Ceiling(plotWidth));
 
             StreamGeometry geom = new StreamGeometry();
             using (StreamGeometryContext ctx = geom.Open())
             {
-                ctx.BeginFigure(firstPoint, isFilled: false, isClosed: false);
-                ctx.PolyLineTo(rest, isStroked: true, isSmoothJoin: false);
+                // Do not draw more horizontal detail than the screen can show.
+                // For dense EEG windows this reduces tens of thousands of points
+                // per channel down to roughly one min/max envelope per pixel column.
+                if (samples.Length > visibleColumns * 2)
+                {
+                    int columnCount = Math.Min(visibleColumns, samples.Length);
+
+                    for (int column = 0; column < columnCount; column++)
+                    {
+                        int start = (int)((long)column * samples.Length / columnCount);
+                        int end = (int)((long)(column + 1) * samples.Length / columnCount);
+
+                        if (end <= start)
+                            end = Math.Min(samples.Length, start + 1);
+
+                        int bucketMin = samples[start];
+                        int bucketMax = samples[start];
+
+                        for (int i = start + 1; i < end; i++)
+                        {
+                            int sample = samples[i];
+                            if (sample < bucketMin) bucketMin = sample;
+                            if (sample > bucketMax) bucketMax = sample;
+                        }
+
+                        double x = LabelColumnWidth +
+                                   column / (double)Math.Max(1, columnCount - 1) * plotWidth;
+
+                        ctx.BeginFigure(new Point(x, ToY(bucketMin)), isFilled: false, isClosed: false);
+                        ctx.LineTo(new Point(x, ToY(bucketMax)), isStroked: true, isSmoothJoin: false);
+                    }
+                }
+                else
+                {
+                    double xStep = plotWidth / Math.Max(1, samples.Length - 1);
+                    ctx.BeginFigure(new Point(LabelColumnWidth, ToY(samples[0])), isFilled: false, isClosed: false);
+
+                    for (int i = 1; i < samples.Length; i++)
+                    {
+                        ctx.LineTo(
+                            new Point(LabelColumnWidth + i * xStep, ToY(samples[i])),
+                            isStroked: true,
+                            isSmoothJoin: false);
+                    }
+                }
             }
-            geom.Freeze(); // Marks geometry as immutable — enables WPF's fast render path.
+
+            geom.Freeze();
 
             PlotCanvas.Children.Add(new Path
             {
                 Data = geom,
-                Stroke = Brushes.DarkBlue, // Already a frozen static brush.
-                StrokeThickness = 0.8
+                Stroke = Brushes.DarkBlue,
+                StrokeThickness = 0.8,
+                IsHitTestVisible = false
             });
+        }
+
+        private double GetChannelZoomFactor(int channelIndex)
+        {
+            double[] factors = ChannelZoomFactors;
+
+            if (factors == null || channelIndex < 0 || channelIndex >= factors.Length)
+                return 1.0;
+
+            double factor = factors[channelIndex];
+
+            if (double.IsNaN(factor) || double.IsInfinity(factor))
+                return 1.0;
+
+            return Math.Max(0.25, Math.Min(4.0, factor));
         }
 
         /// <summary>
@@ -469,7 +626,8 @@ namespace SzMVC.Views
                 X2 = canvasWidth,
                 Y2 = rowTop,
                 Stroke = Brushes.LightGray,
-                StrokeThickness = 0.5
+                StrokeThickness = 0.5,
+                IsHitTestVisible = false
             });
         }
 
@@ -497,7 +655,8 @@ namespace SzMVC.Views
                     X2 = x,
                     Y2 = canvasHeight,
                     Stroke = Brushes.Gray,
-                    StrokeThickness = 0.8
+                    StrokeThickness = 0.8,
+                    IsHitTestVisible = false
                 });
 
                 if (s % 10 == 0)
@@ -516,6 +675,29 @@ namespace SzMVC.Views
             }
         }
 
+        private void DrawHighlightedChannelOverlay(int channelCount, double rowHeight, double plotWidth)
+        {
+            if (HighlightedChannelIndex is not int channelIndex)
+                return;
+
+            if (channelIndex < 0 || channelIndex >= channelCount)
+                return;
+
+            var highlightRect = new Rectangle
+            {
+                Width = plotWidth,
+                Height = rowHeight,
+                Fill = HighlightedChannelFill,
+                Stroke = HighlightedChannelStroke,
+                StrokeThickness = 2.5,
+                IsHitTestVisible = false
+            };
+
+            Canvas.SetLeft(highlightRect, LabelColumnWidth);
+            Canvas.SetTop(highlightRect, channelIndex * rowHeight);
+            AddOverlayElement(highlightRect);
+        }
+
         /// <summary>
         /// Draws a translucent red rectangle (or a single vertical line on a
         /// first-click-only selection) over the chosen channel row.
@@ -531,6 +713,8 @@ namespace SzMVC.Views
             double rowHeight = canvasHeight / channelCount;
             double pixelsPerSecond = plotWidth / WindowSeconds;
             int windowEnd = StartSecond + WindowSeconds;
+
+            DrawHighlightedChannelOverlay(channelCount, rowHeight, plotWidth);
 
             if (SavedSelections != null)
             {
@@ -559,13 +743,14 @@ namespace SzMVC.Views
                     {
                         Width = sWidth,
                         Height = rowHeight,
-                        Fill = new SolidColorBrush(Color.FromArgb(50, 180, 0, 0)),
-                        Stroke = new SolidColorBrush(Color.FromArgb(200, 180, 0, 0)),
-                        StrokeThickness = 1.5
+                        Fill = SavedSelectionFill,
+                        Stroke = SavedSelectionStroke,
+                        StrokeThickness = 1.5,
+                        IsHitTestVisible = false
                     };
                     Canvas.SetLeft(savedRect, sx1);
                     Canvas.SetTop(savedRect, savedRowTop);
-                    PlotCanvas.Children.Add(savedRect);
+                    AddOverlayElement(savedRect);
                 }
             }
 
@@ -593,14 +778,15 @@ namespace SzMVC.Views
 
             if (width < 2)
             {
-                PlotCanvas.Children.Add(new Line
+                AddOverlayElement(new Line
                 {
                     X1 = left,
                     X2 = left,
                     Y1 = rowTop,
                     Y2 = rowTop + rowHeight,
                     Stroke = Brushes.Red,
-                    StrokeThickness = 2
+                    StrokeThickness = 2,
+                    IsHitTestVisible = false
                 });
                 return;
             }
@@ -609,13 +795,14 @@ namespace SzMVC.Views
             {
                 Width = width,
                 Height = rowHeight,
-                Fill = new SolidColorBrush(Color.FromArgb(60, 220, 50, 50)),
+                Fill = ActiveSelectionFill,
                 Stroke = Brushes.Red,
-                StrokeThickness = 1.2
+                StrokeThickness = 1.2,
+                IsHitTestVisible = false
             };
             Canvas.SetLeft(rect, left);
             Canvas.SetTop(rect, rowTop);
-            PlotCanvas.Children.Add(rect);
+            AddOverlayElement(rect);
         }
 
         private static void OnPlaybackMarkerChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
