@@ -3,135 +3,796 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vlc="clr-namespace:LibVLCSharp.WPF;assembly=LibVLCSharp.WPF"
         xmlns:converters="clr-namespace:SzMVC.Converters"
+        xmlns:viewModels="clr-namespace:SzMVC.ViewModels"
         WindowStyle="SingleBorderWindow"
         WindowState="Normal"
         ResizeMode="CanResize"
-        Background="Black"
+        Background="{DynamicResource WindowBackgroundBrush}"
+        FontFamily="Segoe UI"
+        FontSize="10"
+        Foreground="{DynamicResource PrimaryTextBrush}"
         Title="Video Window">
 
     <Window.Resources>
         <converters:PlayPauseConverter x:Key="PlayPauseConverter"/>
+
+        <SolidColorBrush x:Key="WindowBackgroundBrush" Color="#0A0C10"/>
+        <SolidColorBrush x:Key="ViewportBackgroundBrush" Color="#07090C"/>
+        <SolidColorBrush x:Key="SidebarBackgroundBrush" Color="#10141B"/>
+        <SolidColorBrush x:Key="SurfaceBrush" Color="#141820"/>
+        <SolidColorBrush x:Key="ElevatedSurfaceBrush" Color="#161C24"/>
+        <SolidColorBrush x:Key="ControlBackgroundBrush" Color="#1E293B"/>
+        <SolidColorBrush x:Key="BorderBrush" Color="#222936"/>
+        <SolidColorBrush x:Key="HoverBorderBrush" Color="#3A475B"/>
+        <SolidColorBrush x:Key="TrackBrush" Color="#252E3D"/>
+        <SolidColorBrush x:Key="PrimaryTextBrush" Color="#F1F5F9"/>
+        <SolidColorBrush x:Key="SecondaryTextBrush" Color="#CBD5E1"/>
+        <SolidColorBrush x:Key="MutedTextBrush" Color="#64748B"/>
+        <SolidColorBrush x:Key="AccentBrush" Color="#38BDF8"/>
+        <SolidColorBrush x:Key="AccentTextBrush" Color="#7DD3FC"/>
+        <SolidColorBrush x:Key="ButtonBorderBrush" Color="#334155"/>
+        <SolidColorBrush x:Key="HoverSurfaceBrush" Color="#263347"/>
+        <SolidColorBrush x:Key="PressedSurfaceBrush" Color="#0C4A6E"/>
+        <SolidColorBrush x:Key="ModeSurfaceBrush" Color="#111A28"/>
+        <SolidColorBrush x:Key="ModeBorderBrush" Color="#2B3C55"/>
+        <SolidColorBrush x:Key="ComboSurfaceBrush" Color="#102A43"/>
+        <SolidColorBrush x:Key="ComboBorderBrush" Color="#2C7DA0"/>
+        <SolidColorBrush x:Key="ComboTextBrush" Color="#67E8F9"/>
+        <SolidColorBrush x:Key="ComboArrowSurfaceBrush" Color="#143B56"/>
+        <SolidColorBrush x:Key="ComboHoverSurfaceBrush" Color="#163A56"/>
+        <SolidColorBrush x:Key="ComboActiveBorderBrush" Color="#22D3EE"/>
+        <SolidColorBrush x:Key="DisabledComboSurfaceBrush" Color="#102033"/>
+        <SolidColorBrush x:Key="DisabledComboBorderBrush" Color="#28465B"/>
+        <SolidColorBrush x:Key="DisabledComboTextBrush" Color="#5F9FB5"/>
+        <SolidColorBrush x:Key="PopupSurfaceBrush" Color="#0B1D2D"/>
+        <SolidColorBrush x:Key="ComboHoverTextBrush" Color="#A5F3FC"/>
+        <SolidColorBrush x:Key="ComboHighlightSurfaceBrush" Color="#164E63"/>
+        <SolidColorBrush x:Key="ComboHighlightTextBrush" Color="#CFFAFE"/>
+        <SolidColorBrush x:Key="ComboSelectedSurfaceBrush" Color="#075985"/>
+        <SolidColorBrush x:Key="ComboSelectedTextBrush" Color="#E0F2FE"/>
+        <SolidColorBrush x:Key="ThumbSurfaceBrush" Color="#CBD5E1"/>
+        <SolidColorBrush x:Key="WhiteBrush" Color="#FFFFFF"/>
+        <SolidColorBrush x:Key="CardSurfaceBrush" Color="#141922"/>
+        <SolidColorBrush x:Key="CardInnerSurfaceBrush" Color="#18202C"/>
+        <SolidColorBrush x:Key="BlueTextBrush" Color="#60A5FA"/>
+        <SolidColorBrush x:Key="VideoSurfaceBrush" Color="#080A0D"/>
+        <SolidColorBrush x:Key="VideoPlaceholderSurfaceBrush" Color="#111827"/>
+        <SolidColorBrush x:Key="VideoPlaceholderBorderBrush" Color="#26344A"/>
+        <SolidColorBrush x:Key="VideoPlaceholderTextBrush" Color="#4D78B6"/>
+        <SolidColorBrush x:Key="StatusSurfaceBrush" Color="#0D2138"/>
+        <SolidColorBrush x:Key="StatusBorderBrush" Color="#143A5C"/>
+
+        <Style x:Key="SidebarButtonStyle" TargetType="{x:Type Button}">
+            <Setter Property="Height" Value="28"/>
+            <Setter Property="Padding" Value="10,0"/>
+            <Setter Property="Background" Value="{DynamicResource ControlBackgroundBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource ButtonBorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Foreground" Value="{DynamicResource SecondaryTextBrush}"/>
+            <Setter Property="FontFamily" Value="Segoe UI"/>
+            <Setter Property="FontSize" Value="10"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="HorizontalContentAlignment" Value="Center"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Button}">
+                        <Border x:Name="Chrome"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="4">
+                            <ContentPresenter Margin="{TemplateBinding Padding}"
+                                              HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                                              RecognizesAccessKey="True"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource HoverSurfaceBrush}"/>
+                                <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource HoverBorderBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource PrimaryTextBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource PressedSurfaceBrush}"/>
+                                <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Chrome" Property="Opacity" Value="0.42"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="ModeButtonStyle"
+               TargetType="{x:Type Button}"
+               BasedOn="{StaticResource SidebarButtonStyle}">
+            <Setter Property="Height" Value="24"/>
+            <Setter Property="FontSize" Value="9"/>
+            <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}"/>
+            <Setter Property="Background" Value="{DynamicResource ModeSurfaceBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource ModeBorderBrush}"/>
+        </Style>
+
+        <Style x:Key="CompactComboBoxStyle" TargetType="{x:Type ComboBox}">
+            <Setter Property="Height" Value="28"/>
+            <Setter Property="Padding" Value="7,2"/>
+            <Setter Property="Background" Value="{DynamicResource ComboSurfaceBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource ComboBorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Foreground" Value="{DynamicResource ComboTextBrush}"/>
+            <Setter Property="FontFamily" Value="Consolas"/>
+            <Setter Property="FontSize" Value="10"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="HorizontalContentAlignment" Value="Left"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="MaxDropDownHeight" Value="180"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type ComboBox}">
+                        <Grid SnapsToDevicePixels="True">
+                            <ToggleButton x:Name="DropDownToggle"
+                                          Background="{TemplateBinding Background}"
+                                          BorderBrush="{TemplateBinding BorderBrush}"
+                                          BorderThickness="{TemplateBinding BorderThickness}"
+                                          Foreground="{TemplateBinding Foreground}"
+                                          Focusable="False"
+                                          ClickMode="Press"
+                                          IsChecked="{Binding IsDropDownOpen,
+                                                              Mode=TwoWay,
+                                                              RelativeSource={RelativeSource TemplatedParent}}">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="{x:Type ToggleButton}">
+                                        <Border x:Name="ComboChrome"
+                                                Background="{TemplateBinding Background}"
+                                                BorderBrush="{TemplateBinding BorderBrush}"
+                                                BorderThickness="{TemplateBinding BorderThickness}"
+                                                CornerRadius="4">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="26"/>
+                                                </Grid.ColumnDefinitions>
+
+                                                <ContentPresenter Grid.Column="0"
+                                                                  Margin="{Binding Padding,
+                                                                                   RelativeSource={RelativeSource AncestorType={x:Type ComboBox}}}"
+                                                                  HorizontalAlignment="{Binding HorizontalContentAlignment,
+                                                                                               RelativeSource={RelativeSource AncestorType={x:Type ComboBox}}}"
+                                                                  VerticalAlignment="{Binding VerticalContentAlignment,
+                                                                                             RelativeSource={RelativeSource AncestorType={x:Type ComboBox}}}"
+                                                                  Content="{Binding SelectionBoxItem,
+                                                                                    RelativeSource={RelativeSource AncestorType={x:Type ComboBox}}}"
+                                                                  ContentTemplate="{Binding SelectionBoxItemTemplate,
+                                                                                            RelativeSource={RelativeSource AncestorType={x:Type ComboBox}}}"
+                                                                  ContentStringFormat="{Binding SelectionBoxItemStringFormat,
+                                                                                                RelativeSource={RelativeSource AncestorType={x:Type ComboBox}}}"
+                                                                  TextElement.Foreground="{TemplateBinding Foreground}"
+                                                                  IsHitTestVisible="False"/>
+
+                                                <Border Grid.Column="1"
+                                                        Margin="0,4,4,4"
+                                                        Background="{DynamicResource ComboArrowSurfaceBrush}"
+                                                        CornerRadius="3">
+                                                    <Path Width="8"
+                                                          Height="5"
+                                                          HorizontalAlignment="Center"
+                                                          VerticalAlignment="Center"
+                                                          Data="M 0 0 L 4 4 L 8 0 Z"
+                                                          Fill="{TemplateBinding Foreground}"
+                                                          Stretch="Fill"/>
+                                                </Border>
+                                            </Grid>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="ComboChrome" Property="Background" Value="{DynamicResource ComboHoverSurfaceBrush}"/>
+                                                <Setter TargetName="ComboChrome" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                            </Trigger>
+                                            <Trigger Property="IsChecked" Value="True">
+                                                <Setter TargetName="ComboChrome" Property="Background" Value="{DynamicResource PressedSurfaceBrush}"/>
+                                                <Setter TargetName="ComboChrome" Property="BorderBrush" Value="{DynamicResource ComboActiveBorderBrush}"/>
+                                            </Trigger>
+                                            <Trigger Property="IsEnabled" Value="False">
+                                                <Setter TargetName="ComboChrome" Property="Background" Value="{DynamicResource DisabledComboSurfaceBrush}"/>
+                                                <Setter TargetName="ComboChrome" Property="BorderBrush" Value="{DynamicResource DisabledComboBorderBrush}"/>
+                                                <Setter Property="Foreground" Value="{DynamicResource DisabledComboTextBrush}"/>
+                                                <Setter TargetName="ComboChrome" Property="Opacity" Value="0.72"/>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+
+                            <Popup x:Name="PART_Popup"
+                                   AllowsTransparency="True"
+                                   Focusable="False"
+                                   IsOpen="{TemplateBinding IsDropDownOpen}"
+                                   Placement="Bottom"
+                                   PlacementTarget="{Binding ElementName=DropDownToggle}"
+                                   PopupAnimation="Fade">
+                                <Border Width="{Binding ActualWidth, ElementName=DropDownToggle}"
+                                        MaxHeight="{TemplateBinding MaxDropDownHeight}"
+                                        Margin="0,3,0,0"
+                                        Padding="1"
+                                        Background="{DynamicResource PopupSurfaceBrush}"
+                                        BorderBrush="{DynamicResource ComboBorderBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="4">
+                                    <ScrollViewer VerticalScrollBarVisibility="Auto"
+                                                  CanContentScroll="True">
+                                        <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/>
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style TargetType="{x:Type ComboBoxItem}">
+            <Setter Property="Background" Value="{DynamicResource PopupSurfaceBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource ComboTextBrush}"/>
+            <Setter Property="BorderBrush" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="8,5"/>
+            <Setter Property="HorizontalContentAlignment" Value="Left"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type ComboBoxItem}">
+                        <Border x:Name="ItemChrome"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="2"
+                                SnapsToDevicePixels="True">
+                            <ContentPresenter Margin="{TemplateBinding Padding}"
+                                              HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="Center"
+                                              TextElement.Foreground="{TemplateBinding Foreground}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="ItemChrome" Property="Background" Value="{DynamicResource ComboHoverSurfaceBrush}"/>
+                                <Setter TargetName="ItemChrome" Property="BorderBrush" Value="{DynamicResource ComboBorderBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource ComboHoverTextBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="ItemChrome" Property="Background" Value="{DynamicResource ComboHighlightSurfaceBrush}"/>
+                                <Setter TargetName="ItemChrome" Property="BorderBrush" Value="{DynamicResource ComboActiveBorderBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource ComboHighlightTextBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="ItemChrome" Property="Background" Value="{DynamicResource ComboSelectedSurfaceBrush}"/>
+                                <Setter TargetName="ItemChrome" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource ComboSelectedTextBrush}"/>
+                                <Setter Property="FontWeight" Value="SemiBold"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.5"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="SliderTrackButtonStyle" TargetType="{x:Type RepeatButton}">
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="IsTabStop" Value="False"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type RepeatButton}">
+                        <Border Height="3"
+                                Background="{TemplateBinding Background}"
+                                CornerRadius="2"/>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="SliderThumbStyle" TargetType="{x:Type Thumb}">
+            <Setter Property="Width" Value="12"/>
+            <Setter Property="Height" Value="12"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Thumb}">
+                        <Border x:Name="ThumbChrome"
+                                Background="{DynamicResource ThumbSurfaceBrush}"
+                                BorderBrush="{DynamicResource ControlBackgroundBrush}"
+                                BorderThickness="1"
+                                CornerRadius="6"/>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="ThumbChrome" Property="Background" Value="{DynamicResource WhiteBrush}"/>
+                                <Setter TargetName="ThumbChrome" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsDragging" Value="True">
+                                <Setter TargetName="ThumbChrome" Property="Background" Value="{DynamicResource AccentTextBrush}"/>
+                                <Setter TargetName="ThumbChrome" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="CompactSliderStyle" TargetType="{x:Type Slider}">
+            <Setter Property="Height" Value="20"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Slider}">
+                        <Grid Height="20" Background="Transparent">
+                            <Track x:Name="PART_Track"
+                                   Margin="0"
+                                   IsDirectionReversed="{TemplateBinding IsDirectionReversed}">
+                                <Track.DecreaseRepeatButton>
+                                    <RepeatButton Command="{x:Static Slider.DecreaseLarge}"
+                                                  Background="{DynamicResource TrackBrush}"
+                                                  Style="{StaticResource SliderTrackButtonStyle}"/>
+                                </Track.DecreaseRepeatButton>
+                                <Track.Thumb>
+                                    <Thumb Style="{StaticResource SliderThumbStyle}"/>
+                                </Track.Thumb>
+                                <Track.IncreaseRepeatButton>
+                                    <RepeatButton Command="{x:Static Slider.IncreaseLarge}"
+                                                  Background="{DynamicResource TrackBrush}"
+                                                  Style="{StaticResource SliderTrackButtonStyle}"/>
+                                </Track.IncreaseRepeatButton>
+                            </Track>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="VisibilityCardCheckBoxStyle" TargetType="{x:Type CheckBox}">
+            <Setter Property="MinHeight" Value="27"/>
+            <Setter Property="Margin" Value="0,0,5,5"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type CheckBox}">
+                        <Border x:Name="CardBorder"
+                                Padding="7,4"
+                                Background="{DynamicResource CardSurfaceBrush}"
+                                BorderBrush="{DynamicResource BorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="4">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+
+                                <ContentPresenter Grid.Column="0"
+                                                  Margin="0,0,6,0"
+                                                  HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                  VerticalAlignment="Center"/>
+
+                                <Border x:Name="CheckBorder"
+                                        Grid.Column="1"
+                                        Width="15"
+                                        Height="15"
+                                        Background="{DynamicResource CardInnerSurfaceBrush}"
+                                        BorderBrush="{DynamicResource ButtonBorderBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="3"
+                                        VerticalAlignment="Center">
+                                    <Path x:Name="CheckMark"
+                                          Margin="3"
+                                          Data="M 0 4 L 3 7 L 8 1"
+                                          Stretch="Uniform"
+                                          Stroke="{DynamicResource AccentTextBrush}"
+                                          StrokeEndLineCap="Round"
+                                          StrokeLineJoin="Round"
+                                          StrokeStartLineCap="Round"
+                                          StrokeThickness="2"
+                                          Visibility="Collapsed"/>
+                                </Border>
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="CheckBorder" Property="Background" Value="{DynamicResource PressedSurfaceBrush}"/>
+                                <Setter TargetName="CheckBorder" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                <Setter TargetName="CheckMark" Property="Visibility" Value="Visible"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="CardBorder" Property="Background" Value="{DynamicResource CardInnerSurfaceBrush}"/>
+                                <Setter TargetName="CardBorder" Property="BorderBrush" Value="{DynamicResource HoverBorderBrush}"/>
+                                <Setter TargetName="CheckBorder" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="CardBorder" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <Style x:Key="SectionHeadingStyle" TargetType="{x:Type TextBlock}">
+            <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}"/>
+            <Setter Property="FontSize" Value="9"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Margin" Value="0,0,0,5"/>
+        </Style>
+
+        <Style x:Key="FieldLabelStyle" TargetType="{x:Type TextBlock}">
+            <Setter Property="Foreground" Value="{DynamicResource SecondaryTextBrush}"/>
+            <Setter Property="FontSize" Value="9"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Margin" Value="0,0,0,4"/>
+        </Style>
     </Window.Resources>
 
-    <Grid>
+    <Grid Background="{DynamicResource WindowBackgroundBrush}">
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*"/>
-            <ColumnDefinition Width="320"/>
+            <ColumnDefinition Width="380"/>
         </Grid.ColumnDefinitions>
 
-        <vlc:VideoView x:Name="VideoView"
-                       Grid.Column="0"
-                       Background="Black"/>
+        <Grid Grid.Column="0"
+              Background="{DynamicResource ViewportBackgroundBrush}">
+            <Border Margin="14"
+                    Background="{DynamicResource VideoSurfaceBrush}"
+                    BorderBrush="{DynamicResource BorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8">
+                <Grid>
+                    <vlc:VideoView x:Name="VideoView"
+                                   Background="{DynamicResource VideoSurfaceBrush}">
+                        <Grid IsHitTestVisible="False">
+                            <Grid.Style>
+                                <Style TargetType="{x:Type Grid}">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding SelectedChannelIndex}" Value="{x:Null}">
+                                            <Setter Property="Visibility" Value="Visible"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Grid.Style>
+
+                            <StackPanel HorizontalAlignment="Center"
+                                        VerticalAlignment="Center">
+                                <Border Width="40"
+                                        Height="40"
+                                        Margin="0,0,0,12"
+                                        Background="{DynamicResource VideoPlaceholderSurfaceBrush}"
+                                        BorderBrush="{DynamicResource VideoPlaceholderBorderBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="20"
+                                        HorizontalAlignment="Center">
+                                    <Path Width="13"
+                                          Height="13"
+                                          Margin="2,0,0,0"
+                                          Data="M 1 0 L 11 6.5 L 1 13 Z"
+                                          Fill="{DynamicResource MutedTextBrush}"
+                                          Stretch="Fill"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"/>
+                                </Border>
+
+                                <TextBlock Text="{Binding SelectedChannelText}"
+                                           Foreground="{DynamicResource VideoPlaceholderTextBrush}"
+                                           FontSize="11"
+                                           HorizontalAlignment="Center"/>
+                            </StackPanel>
+                        </Grid>
+                    </vlc:VideoView>
+                </Grid>
+            </Border>
+        </Grid>
 
         <Border Grid.Column="1"
-                Background="#222"
-                Padding="16">
-            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                Background="{DynamicResource SidebarBackgroundBrush}"
+                BorderBrush="{DynamicResource BorderBrush}"
+                BorderThickness="1,0,0,0">
+            <ScrollViewer Padding="10"
+                          HorizontalScrollBarVisibility="Disabled"
+                          VerticalScrollBarVisibility="Auto">
                 <StackPanel Orientation="Vertical">
-                    <TextBlock Text="Video Review"
-                               Foreground="White"
-                               FontSize="20"
-                               FontWeight="Bold"
-                               Margin="0,0,0,18"/>
-
-                    <TextBlock Text="{Binding CurrentSecond, StringFormat=EEG Time: {0}s}"
-                               Foreground="White"
-                               FontSize="18"
-                               Margin="0,0,0,8"/>
-
-                    <TextBlock Text="{Binding SelectedChannelText}"
-                               Foreground="#DDDDDD"
-                               FontSize="13"
-                               TextWrapping="Wrap"
-                               Margin="0,0,0,22"/>
-
-                    <Grid Margin="0,0,0,18">
+                    <Grid Margin="0,0,0,8">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="16"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+
+                        <TextBlock Grid.Row="0"
+                                   Grid.Column="0"
+                                   Text="Video Review"
+                                   Foreground="{DynamicResource PrimaryTextBrush}"
+                                   FontSize="12"
+                                   FontWeight="SemiBold"
+                                   VerticalAlignment="Center"/>
+
+                        <Border Grid.Row="0"
+                                Grid.Column="1"
+                                Padding="7,3"
+                                Background="{DynamicResource StatusSurfaceBrush}"
+                                BorderBrush="{DynamicResource StatusBorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="3">
+                            <TextBlock Text="{Binding CurrentSecond, StringFormat=EEG Time: {0}s}"
+                                       Foreground="{DynamicResource BlueTextBrush}"
+                                       FontFamily="Consolas"
+                                       FontSize="9"/>
+                        </Border>
+
+                        <TextBlock Grid.Row="1"
+                                   Grid.ColumnSpan="2"
+                                   Margin="0,4,0,0"
+                                   Text="{Binding SelectedChannelText}"
+                                   TextTrimming="CharacterEllipsis"
+                                   Foreground="{DynamicResource MutedTextBrush}"
+                                   FontSize="9"/>
+                    </Grid>
+
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="6"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="6"/>
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
 
-                        <StackPanel Grid.Column="0"
-                                    Orientation="Vertical">
-                            <TextBlock Text="Pause between screens"
-                                       Foreground="White"
-                                       FontWeight="Bold"
-                                       Margin="0,0,0,6"/>
+                        <Button Grid.Column="0"
+                                Content="Fast Detection"
+                                Command="{Binding FastDetectionCommand}"
+                                Style="{StaticResource SidebarButtonStyle}"/>
 
-                            <StackPanel Orientation="Horizontal">
-                                <ComboBox Width="90"
-                                          SelectedValue="{Binding ScreenChangeDelaySeconds, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                          SelectedValuePath="Content">
-                                    <ComboBoxItem Content="1" />
-                                    <ComboBoxItem Content="2" />
-                                    <ComboBoxItem Content="3" />
-                                    <ComboBoxItem Content="4" />
-                                    <ComboBoxItem Content="5" />
-                                </ComboBox>
+                        <Button Grid.Column="2"
+                                Content="Screen Swap"
+                                Command="{Binding ScreenSwapCommand}"
+                                Style="{StaticResource SidebarButtonStyle}"
+                                ToolTip="With two monitors, swaps the maximized EEG signal and video windows between displays."/>
 
-                                <TextBlock Text="sec"
-                                           Foreground="White"
-                                           VerticalAlignment="Center"
-                                           Margin="8,0,0,0"/>
-                            </StackPanel>
-                        </StackPanel>
-
-                        <StackPanel Grid.Column="2"
-                                    Orientation="Vertical">
-                            <TextBlock Text="Window size"
-                                       Foreground="White"
-                                       FontWeight="Bold"
-                                       Margin="0,0,0,6"/>
-
-                            <StackPanel Orientation="Horizontal">
-                                <ComboBox Width="90"
-                                          SelectedValue="{Binding WindowSecondsSetting, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                          SelectedValuePath="Content">
-                                    <ComboBoxItem Content="30" />
-                                    <ComboBoxItem Content="60" />
-                                    <ComboBoxItem Content="90" />
-                                </ComboBox>
-
-                                <TextBlock Text="sec"
-                                           Foreground="White"
-                                           VerticalAlignment="Center"
-                                           Margin="8,0,0,0"/>
-                            </StackPanel>
-                        </StackPanel>
+                        <Button Grid.Column="4"
+                                Content="{Binding ThemeButtonText}"
+                                Command="{Binding ToggleThemeCommand}"
+                                Style="{StaticResource SidebarButtonStyle}"
+                                ToolTip="Switches both application windows between dark mode and black-and-white light mode."/>
                     </Grid>
 
-                    <Separator Margin="0,2,0,16"/>
+                    <Border Margin="0,0,0,8"
+                            Padding="7"
+                            Background="{DynamicResource SurfaceBrush}"
+                            BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="4">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
 
-                    <ItemsControl ItemsSource="{Binding ChannelZoomSettings}">
-                        <ItemsControl.ItemTemplate>
-                            <DataTemplate>
-                                <Grid Margin="0,0,0,8">
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="Pause between screens"
+                                           Style="{StaticResource FieldLabelStyle}"/>
+                                <Grid>
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="45"/>
                                         <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="58"/>
+                                        <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
-
-                                    <TextBlock Grid.Column="0"
-                                               Text="{Binding ChannelText}"
-                                               Foreground="White"
-                                               VerticalAlignment="Center"/>
-
-                                    <Slider Grid.Column="1"
-                                            Minimum="0.25"
-                                            Maximum="4"
-                                            TickFrequency="0.25"
-                                            IsSnapToTickEnabled="True"
-                                            Value="{Binding ZoomFactor, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                            VerticalAlignment="Center"/>
-
-                                    <TextBlock Grid.Column="2"
-                                               Text="{Binding ZoomFactor, StringFormat={}{0:0.00}x}"
-                                               Foreground="#DDDDDD"
-                                               HorizontalAlignment="Right"
+                                    <ComboBox Grid.Column="0"
+                                              SelectedValue="{Binding ScreenChangeDelaySeconds, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                              SelectedValuePath="Content"
+                                              Style="{StaticResource CompactComboBoxStyle}">
+                                        <ComboBoxItem Content="1"/>
+                                        <ComboBoxItem Content="2"/>
+                                        <ComboBoxItem Content="3"/>
+                                        <ComboBoxItem Content="4"/>
+                                        <ComboBoxItem Content="5"/>
+                                    </ComboBox>
+                                    <TextBlock Grid.Column="1"
+                                               Margin="5,0,0,0"
+                                               Text="sec"
+                                               Foreground="{DynamicResource MutedTextBrush}"
+                                               FontSize="9"
                                                VerticalAlignment="Center"/>
                                 </Grid>
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="Window size"
+                                           Style="{StaticResource FieldLabelStyle}"/>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <ComboBox Grid.Column="0"
+                                              SelectedValue="{Binding WindowSecondsSetting, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                              SelectedValuePath="Content"
+                                              Style="{StaticResource CompactComboBoxStyle}">
+                                        <ComboBoxItem Content="30"/>
+                                        <ComboBoxItem Content="60"/>
+                                        <ComboBoxItem Content="90"/>
+                                        <ComboBoxItem Content="120"/>
+                                    </ComboBox>
+                                    <TextBlock Grid.Column="1"
+                                               Margin="5,0,0,0"
+                                               Text="sec"
+                                               Foreground="{DynamicResource MutedTextBrush}"
+                                               FontSize="9"
+                                               VerticalAlignment="Center"/>
+                                </Grid>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="6"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <Button Grid.Column="0"
+                                Content="{Binding AutoZoomButtonText}"
+                                Command="{Binding ToggleAutoZoomCommand}"
+                                Style="{StaticResource ModeButtonStyle}"/>
+
+                        <Button Grid.Column="2"
+                                Content="{Binding ChannelOverlapButtonText}"
+                                Command="{Binding ToggleChannelOverlapCommand}"
+                                Style="{StaticResource ModeButtonStyle}"
+                                ToolTip="Contained keeps every visible EEG trace inside its row. Overlap removes ordinary row divider lines and allows zoomed visible traces to cross into neighboring rows."/>
+                    </Grid>
+
+                    <TextBlock Text="ZOOM CONTROLS"
+                               Style="{StaticResource SectionHeadingStyle}"/>
+
+                    <Border Margin="0,0,0,8"
+                            Padding="7,4"
+                            Background="{DynamicResource SurfaceBrush}"
+                            BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="4">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="34"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="48"/>
+                            </Grid.ColumnDefinitions>
+
+                            <TextBlock Grid.Column="0"
+                                       Text="All"
+                                       Foreground="{DynamicResource AccentTextBrush}"
+                                       FontSize="9"
+                                       FontWeight="SemiBold"
+                                       VerticalAlignment="Center"/>
+
+                            <Slider Grid.Column="1"
+                                    Margin="3,0,7,0"
+                                    Minimum="{x:Static viewModels:ChannelZoomSetting.MinimumZoomFactor}"
+                                    Maximum="{x:Static viewModels:ChannelZoomSetting.ManualMaximumZoomFactor}"
+                                    TickFrequency="0.25"
+                                    IsSnapToTickEnabled="True"
+                                    Value="{Binding AllChannelZoomFactor, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                    Style="{StaticResource CompactSliderStyle}"
+                                    VerticalAlignment="Center"/>
+
+                            <TextBlock Grid.Column="2"
+                                       Text="{Binding AllChannelZoomFactor, StringFormat={}{0:0.00}x}"
+                                       Foreground="{DynamicResource BlueTextBrush}"
+                                       FontFamily="Consolas"
+                                       FontSize="9"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center"/>
+                        </Grid>
+                    </Border>
+
+                    <TextBlock Text="INDIVIDUAL CHANNEL ZOOM"
+                               Style="{StaticResource SectionHeadingStyle}"/>
+
+                    <Border Margin="0,0,0,10"
+                            Padding="7,4"
+                            Background="{DynamicResource SurfaceBrush}"
+                            BorderBrush="{DynamicResource BorderBrush}"
+                            BorderThickness="1"
+                            CornerRadius="4">
+                        <ItemsControl ItemsSource="{Binding ChannelZoomSettings}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid Height="24">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="34"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="68"/>
+                                        </Grid.ColumnDefinitions>
+
+                                        <TextBlock Grid.Column="0"
+                                                   Text="{Binding ChannelText}"
+                                                   Foreground="{DynamicResource AccentTextBrush}"
+                                                   FontFamily="Consolas"
+                                                   FontSize="9"
+                                                   VerticalAlignment="Center"/>
+
+                                        <Slider Grid.Column="1"
+                                                Margin="3,0,7,0"
+                                                Minimum="{x:Static viewModels:ChannelZoomSetting.MinimumZoomFactor}"
+                                                Maximum="{Binding ZoomSliderMaximum}"
+                                                TickFrequency="0.25"
+                                                IsSnapToTickEnabled="True"
+                                                Value="{Binding ZoomFactor, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                Style="{StaticResource CompactSliderStyle}"
+                                                VerticalAlignment="Center"/>
+
+                                        <TextBlock Grid.Column="2"
+                                                   Text="{Binding ZoomFactor, StringFormat={}{0:0.00}x}"
+                                                   Foreground="{DynamicResource BlueTextBrush}"
+                                                   FontFamily="Consolas"
+                                                   FontSize="9"
+                                                   HorizontalAlignment="Right"
+                                                   VerticalAlignment="Center"/>
+                                    </Grid>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </Border>
+
+                    <TextBlock Text="EEG CHANNEL VISIBILITY"
+                               Style="{StaticResource SectionHeadingStyle}"/>
+
+                    <ItemsControl ItemsSource="{Binding ChannelZoomSettings}">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <UniformGrid Columns="2"/>
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <CheckBox AutomationProperties.Name="{Binding VisibilityText}"
+                                          IsChecked="{Binding IsVisible, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                          Style="{StaticResource VisibilityCardCheckBoxStyle}">
+                                    <Grid VerticalAlignment="Center">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+
+                                        <TextBlock Grid.Column="0"
+                                                   Text="{Binding ChannelText}"
+                                                   Foreground="{DynamicResource PrimaryTextBrush}"
+                                                   FontFamily="Consolas"
+                                                   FontSize="9"
+                                                   FontWeight="SemiBold"
+                                                   VerticalAlignment="Center"/>
+
+                                        <Border Grid.Column="1"
+                                                Margin="6,0,0,0"
+                                                Padding="4,1"
+                                                MinWidth="23"
+                                                Background="{DynamicResource ControlBackgroundBrush}"
+                                                CornerRadius="2">
+                                            <TextBlock Text="{Binding ChannelLabel}"
+                                                       Foreground="{DynamicResource SecondaryTextBrush}"
+                                                       FontFamily="Consolas"
+                                                       FontSize="8"
+                                                       HorizontalAlignment="Center"/>
+                                        </Border>
+                                    </Grid>
+                                </CheckBox>
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>

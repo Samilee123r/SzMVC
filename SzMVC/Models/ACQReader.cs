@@ -1,287 +1,391 @@
 ﻿/// <summary>
-/// Authors: V1:Kyle Thomson, V2:Samantha Roberts 
+/// Authors: V1:Kyle Thomson, V2:Samantha Roberts
 /// Date: April 2026
 /// Organization: Anticonvulsant Drug Development (ADD) Program, University of Utah
 ///
 /// File Contents
 /// Defines a reader for BIOPAC ACQ files containing raw EEG data.
-/// This class is responsible for opening ACQ files, reading header
-/// metadata, extracting channel labels, and loading raw Int32 sample
-/// data for one or more channels over a requested time range.
-///
-/// This implementation assumes that EEG samples are stored as Int32
-/// values in the ACQ data region, and that the data start offset is
-/// measured from the beginning of the file (legacy ACQ format, idk 
-/// if that assumption is correct)./////////////////////////////////////////////////////////////
+/// Small/typical recordings are deinterleaved into channel-major RAM during
+/// startup so every interactive read is a contiguous memory copy. Larger files
+/// retain a buffered, thread-safe disk fallback.
 /// </summary>
 
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace SzMVC.Models
 {
-    /// <summary>
-    /// Reads raw EEG data from BIOPAC ACQ files and stores metadata
-    /// about the currently opened file.
-    /// </summary>
     public sealed class AcqReader : IDisposable
     {
-        /// <summary>
-        /// Number of bytes used to store one EEG sample.
-        /// This project assumes Int32 sample storage, which is 4 bytes./////////////////////////////////////////
-        /// </summary>
         private const int BytesPerSample = 4;
+        private const int StreamBufferBytes = 1024 * 1024;
+        private const int DecodeBufferTargetBytes = 8 * 1024 * 1024;
+        private const int SecondsPerHour = 60 * 60;
+        private const double SampleRateIntegerTolerance = 0.000001;
 
         /// <summary>
-        /// File stream for the currently opened ACQ file.
+        /// Default upper bound for eagerly cached sample data. The payload, not
+        /// the ACQ header, is compared with this limit.
         /// </summary>
+        public const long DefaultMaximumInMemoryDataBytes = 1024L * 1024L * 1024L;
+
+        private readonly object streamLock = new();
+        private readonly long maximumInMemoryDataBytes;
+
         private FileStream? stream;
-
-        /// <summary>
-        /// Binary reader used to read values from the ACQ file.
-        /// </summary>
         private BinaryReader? reader;
 
-        /// <summary>
-        /// Cached end-of-file position for the currently opened ACQ file.
-        /// Used to avoid reading past the end of the file.
-        /// </summary>
-        private long endOfFile;
-
-        /// <summary>
-        /// Length of the extended header region in bytes.
-        /// This is read from the ACQ header.
-        /// </summary>
         private int extendedHeaderLength;
-
-        /// <summary>
-        /// Length of a single channel header block in bytes.
-        /// </summary>
         private int channelHeaderLength;
-
-        /// <summary>
-        /// Length of the foreign header block in bytes.
-        /// </summary>
         private int foreignHeaderLength;
+        private long completeSampleFrameCount;
 
         /// <summary>
-        /// Full path of the currently opened ACQ file.
+        /// Immutable full-recording data, indexed as [channel][sample]. It is
+        /// assigned only after a complete successful preload.
         /// </summary>
+        private int[][]? cachedChannelData;
+
+        public AcqReader()
+            : this(DefaultMaximumInMemoryDataBytes)
+        {
+        }
+
+        public AcqReader(long maximumInMemoryDataBytes)
+        {
+            if (maximumInMemoryDataBytes < 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(maximumInMemoryDataBytes),
+                    "The in-memory ACQ limit cannot be negative.");
+            }
+
+            this.maximumInMemoryDataBytes = maximumInMemoryDataBytes;
+        }
+
         public string filePath { get; private set; } = string.Empty;
 
-        /// <summary>
-        /// Total number of channels defined in the ACQ file.
-        ///
-        /// This reflects the physical file structure, not the number of
-        /// meaningful or non-empty channels. If the file defines 12 channels,
-        /// this value remains 12 even if some are labeled "E". /////////////////////////////////////////////
-        /// </summary>
         public int channelCount { get; private set; }
 
-        /// <summary>
-        /// Sampling rate of the EEG data in Hertz (samples per second).
-        /// </summary>
         public int sampleRate { get; private set; }
 
         /// <summary>
-        /// Duration of the ACQ recording in seconds.
+        /// Describes a non-integral sample rate found in the ACQ time base.
+        /// Empty when the reciprocal is an integer within floating-point tolerance.
         /// </summary>
+        public string sampleRateWarning { get; private set; } = string.Empty;
+
         public int durationSeconds { get; private set; }
 
-        /// <summary>
-        /// Byte offset from the beginning of the file where raw EEG sample
-        /// data begins. All data reads start relative to this position.
-        ///
-        /// For legacy ACQ files, this offset is measured from file position 0.////////////////////////////////////
-        /// </summary>
         public int dataStartOffset { get; private set; }
 
-        /// <summary>
-        /// Channel labels read directly from the ACQ header.
-        ///
-        /// The number of items in this list should match channelCount.
-        /// Labels may include meaningful names such as "G5" or  "E" 
-        /// for empty/unused channels.
-        /// </summary>
-        public IReadOnlyList<string> channelLabels { get; private set; } = new List<string>();
+        public IReadOnlyList<string> channelLabels { get; private set; } = Array.Empty<string>();
 
-        /// <summary>
-        /// Indicates whether an ACQ file is currently open and ready for reading.
-        /// </summary>
         public bool isOpen { get; private set; }
 
         /// <summary>
-        /// Releases any open file handles and suppresses finalization.
+        /// True when the full usable ACQ sample payload has been loaded and
+        /// deinterleaved into RAM. In this mode the source file handle is closed.
         /// </summary>
+        public bool isDataCachedInMemory => cachedChannelData != null;
+
+        public long cachedDataBytes { get; private set; }
+
+        public long maximumCachedDataBytes => maximumInMemoryDataBytes;
+
         public void Dispose()
         {
             close();
             GC.SuppressFinalize(this);
         }
 
-        /// <summary>
-        /// Closes the currently opened ACQ file and resets all metadata
-        /// properties to their default values. This is safe to call even
-        /// if no file is currently open.
-        /// </summary>
         public void close()
         {
-            reader?.Dispose();
-            reader = null;
+            lock (streamLock)
+            {
+                releaseFileHandles();
 
-            stream?.Dispose();
-            stream = null;
+                cachedChannelData = null;
+                cachedDataBytes = 0;
 
-            isOpen = false;
-
-            filePath = string.Empty;
-            channelCount = 0;
-            sampleRate = 0;
-            durationSeconds = 0;
-            dataStartOffset = 0;
-            channelLabels = new List<string>();
-            endOfFile = 0;
-            extendedHeaderLength = 0;
-            channelHeaderLength = 0;
-            foreignHeaderLength = 0;
+                isOpen = false;
+                filePath = string.Empty;
+                channelCount = 0;
+                sampleRate = 0;
+                sampleRateWarning = string.Empty;
+                durationSeconds = 0;
+                dataStartOffset = 0;
+                channelLabels = Array.Empty<string>();
+                extendedHeaderLength = 0;
+                channelHeaderLength = 0;
+                foreignHeaderLength = 0;
+                completeSampleFrameCount = 0;
+            }
         }
 
         /// <summary>
-        /// Opens an ACQ file and reads its header metadata.
+        /// Opens an ACQ file and eagerly caches its complete usable sample payload
+        /// when it is safe and within the configured size limit.
         /// </summary>
-        /// <param name="newFilePath">Full path to the ACQ file.</param>
         public void open(string newFilePath)
+            => open(newFilePath, preloadSamples: true);
+
+        /// <summary>
+        /// Opens an ACQ file with optional eager sample loading. Pass false for a
+        /// short-lived metadata-only reader so channel-label discovery does not
+        /// load the same recording a second time.
+        /// </summary>
+        public void open(string newFilePath, bool preloadSamples)
         {
             if (string.IsNullOrWhiteSpace(newFilePath))
-            {
                 throw new ArgumentException("File path cannot be empty.", nameof(newFilePath));
-            }
 
             if (!File.Exists(newFilePath))
-            {
                 throw new FileNotFoundException("ACQ file was not found.", newFilePath);
+
+            lock (streamLock)
+            {
+                close();
+
+                try
+                {
+                    stream = new FileStream(
+                        newFilePath,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.Read,
+                        StreamBufferBytes,
+                        preloadSamples ? FileOptions.SequentialScan : FileOptions.RandomAccess);
+
+                    reader = new BinaryReader(stream, Encoding.ASCII, leaveOpen: true);
+                    filePath = newFilePath;
+
+                    readHeader();
+
+                    if (preloadSamples && shouldCacheSamplesInMemory())
+                        tryLoadAllSamplesIntoMemory();
+
+                    if (cachedChannelData != null)
+                        releaseFileHandles();
+                    else if (preloadSamples)
+                        reopenDiskReaderForRandomAccess();
+
+                    isOpen = true;
+                }
+                catch
+                {
+                    close();
+                    throw;
+                }
             }
-
-            close();
-
-            stream = new FileStream(newFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-            reader = new BinaryReader(stream, Encoding.ASCII, leaveOpen: false);
-
-            stream.Seek(0, SeekOrigin.End);
-            endOfFile = stream.Position;
-
-            filePath = newFilePath;
-            readHeader();
-
-            isOpen = true;
         }
 
-        /// <summary>
-        /// Reads all channels over a requested time range.
-        /// </summary>
-        /// <param name="startSecond">Starting time in seconds.</param>
-        /// <param name="lengthSeconds">Length of time to read in seconds.</param>
-        /// <returns>A jagged array indexed as [channel][sample].</returns>
         public int[][] readChannels(int startSecond, int lengthSeconds)
         {
-            ensureOpen();
-            validateTimeRange(startSecond, lengthSeconds);
+            int[][]? memoryData;
+            int localSampleRate;
+            int localChannelCount;
 
-            int samplesPerChannel = checked(sampleRate * lengthSeconds);
-            int[][] data = createBuffer(channelCount, samplesPerChannel);
+            lock (streamLock)
+            {
+                ensureOpen();
+                validateTimeRange(startSecond, lengthSeconds);
+                memoryData = cachedChannelData;
+                localSampleRate = sampleRate;
+                localChannelCount = channelCount;
 
-            stream!.Seek(computeSeekPoint(startSecond), SeekOrigin.Begin);
+                if (memoryData == null)
+                {
+                    int diskSamplesPerChannel = checked(localSampleRate * lengthSeconds);
+                    int[][] diskData = createBuffer(localChannelCount, diskSamplesPerChannel);
 
-            fillMultiChannelBuffer(reader!, data, channelCount, samplesPerChannel, endOfFile);
+                    ensureDiskReaderAvailable();
+                    stream!.Seek(computeSeekPoint(startSecond), SeekOrigin.Begin);
+                    int completeFramesRead = fillChannelsFromInterleavedStream(
+                        stream,
+                        diskData,
+                        0,
+                        diskSamplesPerChannel);
+
+                    ensureCompleteRead(
+                        startSecond,
+                        lengthSeconds,
+                        diskSamplesPerChannel,
+                        completeFramesRead);
+
+                    return diskData;
+                }
+            }
+
+            int samplesPerChannel = checked(localSampleRate * lengthSeconds);
+            int[][] data = createBuffer(localChannelCount, samplesPerChannel);
+            int availableSamples = memoryData.Length > 0
+                ? memoryData[0].Length
+                : 0;
+
+            copyCachedChannels(
+                memoryData,
+                data,
+                startSecond,
+                samplesPerChannel,
+                localSampleRate,
+                localChannelCount,
+                availableSamples);
 
             return data;
         }
 
-        /// <summary>
-        /// Reads only one channel over a requested time range.
-        ///
-        /// Unlike readChannels(...), this method does not allocate buffers
-        /// for every channel. It reads sequentially through interleaved data,
-        /// discarding samples from other channels using a stack-allocated skip
-        /// buffer to avoid repeated seek calls and allow OS read-ahead to work
-        /// effectively.
-        /// </summary>
-        /// <param name="channelIndex">Zero-based channel index.</param>
-        /// <param name="startSecond">Starting time in seconds.</param>
-        /// <param name="lengthSeconds">Length of time to read in seconds.</param>
-        /// <returns>An array of Int32 samples for the requested channel.</returns>
         public int[] readChannel(int channelIndex, int startSecond, int lengthSeconds)
         {
-            ensureOpen();
+            int[][]? memoryData;
+            int localSampleRate;
 
-            if (channelIndex < 0 || channelIndex >= channelCount)
+            lock (streamLock)
             {
-                throw new ArgumentOutOfRangeException(nameof(channelIndex),
-                    $"Channel index must be between 0 and {channelCount - 1}. Got: {channelIndex}.");
+                ensureOpen();
+                validateTimeRange(startSecond, lengthSeconds);
+                validateChannelIndex(channelIndex);
+                memoryData = cachedChannelData;
+                localSampleRate = sampleRate;
+
+                if (memoryData == null)
+                {
+                    int diskSamplesToRead = checked(localSampleRate * lengthSeconds);
+                    int[] diskChannelData = new int[diskSamplesToRead];
+
+                    ensureDiskReaderAvailable();
+                    stream!.Seek(computeSeekPoint(startSecond), SeekOrigin.Begin);
+                    int completeFramesRead = fillOneChannelFromInterleavedStream(
+                        stream,
+                        channelIndex,
+                        diskChannelData,
+                        diskSamplesToRead);
+
+                    ensureCompleteRead(
+                        startSecond,
+                        lengthSeconds,
+                        diskSamplesToRead,
+                        completeFramesRead);
+
+                    return diskChannelData;
+                }
             }
 
-            validateTimeRange(startSecond, lengthSeconds);
-
-            int samplesToRead = checked(sampleRate * lengthSeconds);
+            int samplesToRead = checked(localSampleRate * lengthSeconds);
             int[] channelData = new int[samplesToRead];
 
-            // Move to the first sample for the requested channel.
-            long firstSamplePosition = computeSeekPoint(startSecond) + ((long)channelIndex * BytesPerSample);
+            copyCachedChannel(
+                memoryData[channelIndex],
+                channelData,
+                startSecond,
+                samplesToRead,
+                localSampleRate);
 
-            stream!.Seek(firstSamplePosition, SeekOrigin.Begin);
-
-            // Bytes to skip per frame after reading the requested channel's sample.
-            // A full interleaved frame is channelCount * BytesPerSample bytes.
-            // We consume one channel's worth, so skip the remaining (channelCount - 1).
-            int bytesToSkipPerFrame = checked((channelCount - 1) * BytesPerSample);
-
-            // Use a stack-allocated buffer to discard interleaved samples sequentially.
-            // This avoids issuing a Seek call per sample, which is costly on HDDs
-            // and prevents the OS from using read-ahead buffering effectively.
-            Span<byte> skipBuffer = stackalloc byte[bytesToSkipPerFrame];
-
-            for (int sampleIndex = 0; sampleIndex < samplesToRead; sampleIndex++)
-            {
-                if (stream.Position + BytesPerSample > endOfFile)
-                {
-                    break;
-                }
-
-                channelData[sampleIndex] = reader!.ReadInt32();
-
-                // For single-channel files there is nothing to skip.
-                if (bytesToSkipPerFrame == 0)
-                {
-                    continue;
-                }
-
-                if (stream.Position + bytesToSkipPerFrame > endOfFile)
-                {
-                    break;
-                }
-
-                int bytesRead = reader.Read(skipBuffer);
-
-                if (bytesRead < bytesToSkipPerFrame)
-                {
-                    // Partial read — the file ended mid-frame.
-                    break;
-                }
-            }
             return channelData;
         }
 
         /// <summary>
-        /// Reads a single channel and writes its raw Int32 samples to an output file.
-        /// Samples are batched into a byte array before writing to minimize
-        /// the number of write calls issued to the file system.
+        /// Calculates one mean-centered RMS value per physical channel for every
+        /// complete hour in the recording. A trailing partial hour is deliberately
+        /// omitted so its display can reuse the preceding complete hour's zoom.
+        /// Recordings shorter than one hour receive one calculation covering all
+        /// available whole seconds, because no prior complete hour exists.
         /// </summary>
-        /// <param name="outputPath">Destination file path.</param>
-        /// <param name="channelIndex">Zero-based channel index.</param>
-        /// <param name="startSecond">Starting time in seconds.</param>
-        /// <param name="lengthSeconds">Length of time to export in seconds.</param>
+        public double[][] calculateHourlyRms()
+        {
+            int[][]? memoryData;
+            int localChannelCount;
+            int localSampleRate;
+            int localDurationSeconds;
+
+            lock (streamLock)
+            {
+                ensureOpen();
+                memoryData = cachedChannelData;
+                localChannelCount = channelCount;
+                localSampleRate = sampleRate;
+                localDurationSeconds = durationSeconds;
+
+                if (localDurationSeconds <= 0 ||
+                    localChannelCount <= 0 ||
+                    localSampleRate <= 0)
+                {
+                    return Array.Empty<double[]>();
+                }
+
+                if (memoryData == null)
+                {
+                    ensureDiskReaderAvailable();
+                    return calculateHourlyRmsFromDisk(
+                        stream!,
+                        localChannelCount,
+                        localSampleRate,
+                        localDurationSeconds);
+                }
+            }
+
+            return calculateHourlyRmsFromMemory(
+                memoryData,
+                localChannelCount,
+                localSampleRate,
+                localDurationSeconds);
+        }
+
+        /// <summary>
+        /// Calculates the exact largest absolute raw sample for every physical
+        /// channel in each recording hour. These values intentionally use
+        /// the same zero-centered raw samples that EEGPlot draws, so an Auto Zoom
+        /// factor derived from them can place the largest peak at the requested
+        /// row-fill target without clipping it. A trailing partial hour is omitted
+        /// so it reuses the preceding complete hour's zoom. If the entire recording
+        /// is shorter than one hour, all available data is calculated once because
+        /// there is no preceding hour to reuse.
+        /// </summary>
+        public double[][] calculateHourlyAbsolutePeaks()
+        {
+            int[][]? memoryData;
+            int localChannelCount;
+            int localSampleRate;
+            int localDurationSeconds;
+
+            lock (streamLock)
+            {
+                ensureOpen();
+                memoryData = cachedChannelData;
+                localChannelCount = channelCount;
+                localSampleRate = sampleRate;
+                localDurationSeconds = durationSeconds;
+
+                if (localDurationSeconds <= 0 ||
+                    localChannelCount <= 0 ||
+                    localSampleRate <= 0)
+                {
+                    return Array.Empty<double[]>();
+                }
+
+                if (memoryData == null)
+                {
+                    ensureDiskReaderAvailable();
+                    return calculateHourlyAbsolutePeaksFromDisk(
+                        stream!,
+                        localChannelCount,
+                        localSampleRate,
+                        localDurationSeconds);
+                }
+            }
+
+            return calculateHourlyAbsolutePeaksFromMemory(
+                memoryData,
+                localChannelCount,
+                localSampleRate,
+                localDurationSeconds);
+        }
+
         public void dumpChannelToFile(
             string outputPath,
             int channelIndex,
@@ -289,168 +393,811 @@ namespace SzMVC.Models
             int lengthSeconds)
         {
             if (string.IsNullOrWhiteSpace(outputPath))
-            {
                 throw new ArgumentException("Output path cannot be empty.", nameof(outputPath));
-            }
 
             int[] channelData = readChannel(channelIndex, startSecond, lengthSeconds);
 
-            // Convert all samples to bytes in one pass using Buffer.BlockCopy,
-            // then write the entire buffer at once rather than one sample at a time.
-            byte[] outputBuffer = new byte[channelData.Length * BytesPerSample];
-            Buffer.BlockCopy(channelData, 0, outputBuffer, 0, outputBuffer.Length);
+            using FileStream fileStream = new FileStream(
+                outputPath,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                StreamBufferBytes,
+                FileOptions.SequentialScan);
 
-            using FileStream fileStream = new FileStream(outputPath, FileMode.Create, FileAccess.Write);
-            fileStream.Write(outputBuffer, 0, outputBuffer.Length);
+            writeChannelSamples(fileStream, channelData);
         }
 
         /// <summary>
-        /// Reads metadata from the ACQ file header and stores it in the reader.
-        ///
-        /// For legacy ACQ files, dataStartOffset is measured from position 0
-        /// in the file (i.e., it is an absolute file offset, not a relative one)./////////////////////////////
+        /// Writes one channel to an output stream that the caller has already
+        /// opened or reserved. This lets a save transaction hold an exclusive
+        /// file reservation before committing its summary row, eliminating the
+        /// check-then-create race of reopening the path with FileMode.CreateNew.
+        /// The stream remains open and is owned by the caller.
         /// </summary>
+        public void dumpChannelToStream(
+            Stream outputStream,
+            int channelIndex,
+            int startSecond,
+            int lengthSeconds)
+        {
+            if (outputStream == null)
+                throw new ArgumentNullException(nameof(outputStream));
+
+            if (!outputStream.CanWrite)
+            {
+                throw new ArgumentException(
+                    "The output stream must be writable.",
+                    nameof(outputStream));
+            }
+
+            int[] channelData = readChannel(channelIndex, startSecond, lengthSeconds);
+            writeChannelSamples(outputStream, channelData);
+        }
+
+        private bool shouldCacheSamplesInMemory()
+        {
+            if (!Environment.Is64BitProcess || maximumInMemoryDataBytes == 0)
+                return false;
+
+            long samplesPerChannel = completeSampleFrameCount;
+            long dataBytes = checked(samplesPerChannel * channelCount * BytesPerSample);
+
+            return samplesPerChannel > 0 &&
+                   samplesPerChannel <= int.MaxValue &&
+                   dataBytes <= maximumInMemoryDataBytes;
+        }
+
+        private void tryLoadAllSamplesIntoMemory()
+        {
+            try
+            {
+                loadAllSamplesIntoMemory();
+            }
+            catch (OutOfMemoryException ex)
+            {
+                // The size guard handles the normal case, but available process RAM
+                // may still be lower than the configured limit. Keep the application
+                // usable through the buffered disk fallback.
+                cachedChannelData = null;
+                cachedDataBytes = 0;
+
+                Debug.WriteLine(
+                    $"ACQ RAM preload was skipped because memory allocation failed: {ex.Message}");
+            }
+        }
+
+        private void loadAllSamplesIntoMemory()
+        {
+            if (stream == null)
+                throw new InvalidOperationException("ACQ stream is not initialized.");
+
+            int samplesPerChannel = checked((int)completeSampleFrameCount);
+            int[][] loadedData = createBuffer(channelCount, samplesPerChannel);
+
+            stream.Seek(dataStartOffset, SeekOrigin.Begin);
+            int samplesLoaded = fillChannelsFromInterleavedStream(
+                stream,
+                loadedData,
+                0,
+                samplesPerChannel);
+
+            if (samplesLoaded != samplesPerChannel)
+            {
+                throw new EndOfStreamException(
+                    $"The ACQ file ended after {samplesLoaded} complete sample frames; " +
+                    $"{samplesPerChannel} complete frames were expected from the file length.");
+            }
+
+            // Publish only the complete cache. Readers can now use these immutable
+            // arrays concurrently without sharing a stream cursor or lock.
+            cachedChannelData = loadedData;
+            cachedDataBytes = checked((long)samplesPerChannel * channelCount * BytesPerSample);
+        }
+
         private void readHeader()
         {
             if (stream == null || reader == null)
-            {
                 throw new InvalidOperationException("ACQ stream is not initialized.");
-            }
+
+            if (stream.Length < 24)
+                throw new InvalidDataException("Invalid ACQ file: the header is incomplete.");
 
             stream.Seek(6, SeekOrigin.Begin);
             extendedHeaderLength = reader.ReadInt32();
             channelCount = reader.ReadInt16();
 
+            if (channelCount <= 0)
+                throw new InvalidDataException("Invalid ACQ file: channel count must be greater than zero.");
+
+            if (extendedHeaderLength < 0 ||
+                (long)extendedHeaderLength + BytesPerSample > stream.Length)
+            {
+                throw new InvalidDataException(
+                    $"Invalid ACQ file: extended header offset {extendedHeaderLength} is outside the file.");
+            }
+
             stream.Seek(16, SeekOrigin.Begin);
             double timeBaseMilliseconds = reader.ReadDouble();
 
-            sampleRate = timeBaseMilliseconds != 0
-                ? (int)(1000.0 / timeBaseMilliseconds)
-                : 0;
+            if (double.IsNaN(timeBaseMilliseconds) ||
+                double.IsInfinity(timeBaseMilliseconds) ||
+                timeBaseMilliseconds <= 0)
+            {
+                throw new InvalidDataException(
+                    "Invalid ACQ file: the sample time base must be finite and greater than zero.");
+            }
+
+            double derivedSampleRate = 1000.0 / timeBaseMilliseconds;
+            double roundedSampleRate = Math.Round(
+                derivedSampleRate,
+                MidpointRounding.AwayFromZero);
+
+            if (double.IsNaN(derivedSampleRate) ||
+                double.IsInfinity(derivedSampleRate) ||
+                roundedSampleRate < 1.0 ||
+                roundedSampleRate > int.MaxValue)
+            {
+                throw new InvalidDataException(
+                    $"Invalid ACQ file: derived sample rate {derivedSampleRate} is outside the supported range.");
+            }
+
+            sampleRate = checked((int)roundedSampleRate);
+
+            if (Math.Abs(derivedSampleRate - roundedSampleRate) > SampleRateIntegerTolerance)
+            {
+                sampleRateWarning =
+                    $"Warning: the ACQ time base implies a non-integer sample rate " +
+                    $"of {derivedSampleRate:0.#########} Hz; using {sampleRate} Hz for time calculations.";
+                Trace.TraceWarning($"{sampleRateWarning} File: '{filePath}'.");
+            }
 
             stream.Seek(extendedHeaderLength, SeekOrigin.Begin);
             channelHeaderLength = reader.ReadInt32();
 
-            List<string> labels = new();
+            if (channelHeaderLength < 6)
+            {
+                throw new InvalidDataException(
+                    $"Invalid ACQ file: channel header length must be at least 6 bytes. Got {channelHeaderLength}.");
+            }
+
+            long allChannelHeadersEnd = checked(
+                (long)extendedHeaderLength + (long)channelHeaderLength * channelCount);
+
+            if (allChannelHeadersEnd + BytesPerSample > stream.Length)
+                throw new InvalidDataException("Invalid ACQ file: channel headers extend past the end of the file.");
+
+            string[] labels = new string[channelCount];
 
             for (int i = 0; i < channelCount; i++)
             {
-                stream.Seek(extendedHeaderLength + (channelHeaderLength * i) + 6, SeekOrigin.Begin);
-                string label = readNullTerminatedAscii(reader, channelHeaderLength - 6);
-                labels.Add(label);
+                long labelOffset = checked(
+                    (long)extendedHeaderLength + (long)channelHeaderLength * i + 6L);
+
+                stream.Seek(labelOffset, SeekOrigin.Begin);
+                labels[i] = EegLabel.Sanitize(
+                    readNullTerminatedAscii(reader, channelHeaderLength - 6),
+                    i);
             }
 
-            stream.Seek(extendedHeaderLength + (channelHeaderLength * channelCount), SeekOrigin.Begin);
+            stream.Seek(allChannelHeadersEnd, SeekOrigin.Begin);
             foreignHeaderLength = reader.ReadInt32();
 
-            // For legacy ACQ files, dataStartOffset is an absolute offset from///////////////////////////////
-            // the beginning of the file (position 0).
-            dataStartOffset = foreignHeaderLength + (4 * channelCount) + (channelHeaderLength * channelCount)
-                              + extendedHeaderLength;
-
-            System.Diagnostics.Debug.Assert(
-            dataStartOffset > 0 && dataStartOffset < stream.Length,
-            $"Suspicious dataStartOffset={dataStartOffset} for '{filePath}'. " +
-            "Verify the formula against a hex editor — the ACQ format assumption " +
-            "may be incorrect for this file.");
-
-            if (channelCount <= 0)
+            if (foreignHeaderLength < 0)
             {
                 throw new InvalidDataException(
-                    "Invalid ACQ file: channel count must be greater than zero.");
+                    $"Invalid ACQ file: foreign header length cannot be negative. Got {foreignHeaderLength}.");
             }
 
-            if (sampleRate <= 0)
+            long computedDataStart = checked(
+                (long)foreignHeaderLength +
+                4L * channelCount +
+                (long)channelHeaderLength * channelCount +
+                extendedHeaderLength);
+
+            if (computedDataStart < 0 || computedDataStart > stream.Length || computedDataStart > int.MaxValue)
             {
                 throw new InvalidDataException(
-                    "Invalid ACQ file: sample rate must be greater than zero.");
+                    $"Invalid ACQ file: computed data start offset {computedDataStart} is outside the file.");
             }
 
-            if (dataStartOffset < 0)
-            {
-                throw new InvalidDataException(
-                    $"Invalid ACQ file: computed data start offset is negative ({dataStartOffset}). " +
-                    $"File: '{filePath}'");
-            }
+            dataStartOffset = (int)computedDataStart;
 
-            long dataBytesAvailable = stream.Length - (long)dataStartOffset;
-            long bytesPerSecond = (long)BytesPerSample * channelCount * sampleRate;
-            long bytesPerFrame = (long)BytesPerSample * channelCount;
-
-            durationSeconds = (int)(dataBytesAvailable / bytesPerSecond);
+            long dataBytesAvailable = stream.Length - dataStartOffset;
+            long bytesPerFrame = checked((long)BytesPerSample * channelCount);
+            completeSampleFrameCount = dataBytesAvailable / bytesPerFrame;
+            durationSeconds = checked((int)(completeSampleFrameCount / sampleRate));
 
             if (dataBytesAvailable % bytesPerFrame != 0)
             {
-                // Trailing bytes that don't complete a full interleaved frame
-                // (one sample per channel). This likely indicates a truncated or
-                // corrupted file. durationSeconds is floored to the last complete second.
-                Console.Error.WriteLine(
-                    $"Warning: ACQ file '{filePath}' has {dataBytesAvailable % bytesPerFrame} " +
-                    $"trailing bytes that do not form a complete interleaved frame " +
-                    $"({bytesPerFrame} bytes = {channelCount} channels x {BytesPerSample} bytes). " +
-                    $"Duration has been floored to {durationSeconds} seconds.");
+                Trace.TraceWarning(
+                    $"ACQ file '{filePath}' has {dataBytesAvailable % bytesPerFrame} trailing bytes " +
+                    $"that do not form a complete {bytesPerFrame}-byte sample frame.");
             }
 
-            channelLabels = labels;
+            channelLabels = Array.AsReadOnly(labels);
         }
 
-        /// <summary>
-        /// Computes the absolute byte offset in the file for the first interleaved
-        /// sample frame at the given start time.
-        /// </summary>
-        /// <param name="startSecond">Starting time in seconds.</param>
-        /// <returns>Absolute file position of the first sample frame.</returns>
+        private int fillChannelsFromInterleavedStream(
+            Stream source,
+            int[][] destination,
+            int destinationStartSample,
+            int samplesRequested)
+        {
+            if (samplesRequested <= 0)
+                return 0;
+
+            int bytesPerFrame = checked(channelCount * BytesPerSample);
+            int framesPerBuffer = Math.Max(1, DecodeBufferTargetBytes / bytesPerFrame);
+            int bufferBytes = checked(framesPerBuffer * bytesPerFrame);
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(bufferBytes);
+            int totalFramesRead = 0;
+
+            try
+            {
+                while (totalFramesRead < samplesRequested)
+                {
+                    int framesWanted = Math.Min(
+                        framesPerBuffer,
+                        samplesRequested - totalFramesRead);
+
+                    int bytesWanted = checked(framesWanted * bytesPerFrame);
+                    int bytesRead = readUpTo(source, buffer, bytesWanted);
+                    int completeFramesRead = bytesRead / bytesPerFrame;
+
+                    if (completeFramesRead <= 0)
+                        break;
+
+                    int sourceOffset = 0;
+                    int destinationSample = destinationStartSample + totalFramesRead;
+
+                    for (int frame = 0; frame < completeFramesRead; frame++, destinationSample++)
+                    {
+                        for (int channel = 0; channel < channelCount; channel++)
+                        {
+                            destination[channel][destinationSample] =
+                                readInt32LittleEndian(buffer, sourceOffset);
+
+                            sourceOffset += BytesPerSample;
+                        }
+                    }
+
+                    totalFramesRead += completeFramesRead;
+
+                    if (completeFramesRead < framesWanted)
+                        break;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
+            return totalFramesRead;
+        }
+
+        private static double[][] calculateHourlyRmsFromMemory(
+            int[][] source,
+            int sourceChannelCount,
+            int sourceSampleRate,
+            int sourceDurationSeconds)
+        {
+            int completeHourCount = sourceDurationSeconds / SecondsPerHour;
+            int intervalCount = completeHourCount > 0 ? completeHourCount : 1;
+            int intervalSeconds = completeHourCount > 0
+                ? SecondsPerHour
+                : sourceDurationSeconds;
+            int samplesPerInterval = checked(sourceSampleRate * intervalSeconds);
+            double[][] result = new double[intervalCount][];
+
+            for (int intervalIndex = 0; intervalIndex < intervalCount; intervalIndex++)
+            {
+                long startSample = checked(
+                    (long)intervalIndex * SecondsPerHour * sourceSampleRate);
+                double[] channelRms = new double[sourceChannelCount];
+
+                for (int channelIndex = 0; channelIndex < sourceChannelCount; channelIndex++)
+                {
+                    channelRms[channelIndex] = calculateCenteredRms(
+                        source[channelIndex],
+                        startSample,
+                        samplesPerInterval);
+                }
+
+                result[intervalIndex] = channelRms;
+            }
+
+            return result;
+        }
+
+        private static double[][] calculateHourlyAbsolutePeaksFromMemory(
+            int[][] source,
+            int sourceChannelCount,
+            int sourceSampleRate,
+            int sourceDurationSeconds)
+        {
+            int completeHourCount = sourceDurationSeconds / SecondsPerHour;
+            int intervalCount = completeHourCount > 0 ? completeHourCount : 1;
+            int intervalSeconds = completeHourCount > 0
+                ? SecondsPerHour
+                : sourceDurationSeconds;
+            int samplesInInterval = checked(sourceSampleRate * intervalSeconds);
+            double[][] result = new double[intervalCount][];
+
+            for (int intervalIndex = 0; intervalIndex < intervalCount; intervalIndex++)
+            {
+                long startSample = checked(
+                    (long)intervalIndex * SecondsPerHour * sourceSampleRate);
+                double[] channelPeaks = new double[sourceChannelCount];
+
+                for (int channelIndex = 0; channelIndex < sourceChannelCount; channelIndex++)
+                {
+                    channelPeaks[channelIndex] = calculateAbsolutePeak(
+                        source[channelIndex],
+                        startSample,
+                        samplesInInterval);
+                }
+
+                result[intervalIndex] = channelPeaks;
+            }
+
+            return result;
+        }
+
+        private double[][] calculateHourlyRmsFromDisk(
+            Stream source,
+            int sourceChannelCount,
+            int sourceSampleRate,
+            int sourceDurationSeconds)
+        {
+            int completeHourCount = sourceDurationSeconds / SecondsPerHour;
+            int intervalCount = completeHourCount > 0 ? completeHourCount : 1;
+            int intervalSeconds = completeHourCount > 0
+                ? SecondsPerHour
+                : sourceDurationSeconds;
+            int samplesPerInterval = checked(sourceSampleRate * intervalSeconds);
+            double[][] result = new double[intervalCount][];
+
+            for (int intervalIndex = 0; intervalIndex < intervalCount; intervalIndex++)
+            {
+                int startSecond = checked(intervalIndex * SecondsPerHour);
+                source.Seek(computeSeekPoint(startSecond), SeekOrigin.Begin);
+                result[intervalIndex] = calculateCenteredRmsFromInterleavedStream(
+                    source,
+                    sourceChannelCount,
+                    samplesPerInterval);
+            }
+
+            return result;
+        }
+
+        private double[][] calculateHourlyAbsolutePeaksFromDisk(
+            Stream source,
+            int sourceChannelCount,
+            int sourceSampleRate,
+            int sourceDurationSeconds)
+        {
+            int completeHourCount = sourceDurationSeconds / SecondsPerHour;
+            int intervalCount = completeHourCount > 0 ? completeHourCount : 1;
+            int intervalSeconds = completeHourCount > 0
+                ? SecondsPerHour
+                : sourceDurationSeconds;
+            int samplesInInterval = checked(sourceSampleRate * intervalSeconds);
+            double[][] result = new double[intervalCount][];
+
+            for (int intervalIndex = 0; intervalIndex < intervalCount; intervalIndex++)
+            {
+                int startSecond = checked(intervalIndex * SecondsPerHour);
+                source.Seek(computeSeekPoint(startSecond), SeekOrigin.Begin);
+                result[intervalIndex] = calculateAbsolutePeaksFromInterleavedStream(
+                    source,
+                    sourceChannelCount,
+                    samplesInInterval);
+            }
+
+            return result;
+        }
+
+        private static double calculateAbsolutePeak(
+            int[] source,
+            long startSample,
+            int sampleCount)
+        {
+            if (source == null ||
+                sampleCount <= 0 ||
+                startSample < 0 ||
+                startSample >= source.LongLength)
+            {
+                return 0.0;
+            }
+
+            long availableCount = Math.Min(
+                (long)sampleCount,
+                source.LongLength - startSample);
+
+            if (availableCount <= 0)
+                return 0.0;
+
+            long peak = 0;
+            long endSample = checked(startSample + availableCount);
+
+            for (long sampleIndex = startSample; sampleIndex < endSample; sampleIndex++)
+            {
+                long magnitude = Math.Abs((long)source[sampleIndex]);
+
+                if (magnitude > peak)
+                    peak = magnitude;
+            }
+
+            return peak;
+        }
+
+        private static double[] calculateAbsolutePeaksFromInterleavedStream(
+            Stream source,
+            int sourceChannelCount,
+            int samplesRequested)
+        {
+            double[] result = new double[sourceChannelCount];
+
+            if (samplesRequested <= 0 || sourceChannelCount <= 0)
+                return result;
+
+            int bytesPerFrame = checked(sourceChannelCount * BytesPerSample);
+            int framesPerBuffer = Math.Max(1, DecodeBufferTargetBytes / bytesPerFrame);
+            int bufferBytes = checked(framesPerBuffer * bytesPerFrame);
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(bufferBytes);
+            long[] channelPeaks = new long[sourceChannelCount];
+            int totalFramesRead = 0;
+
+            try
+            {
+                while (totalFramesRead < samplesRequested)
+                {
+                    int framesWanted = Math.Min(
+                        framesPerBuffer,
+                        samplesRequested - totalFramesRead);
+                    int bytesWanted = checked(framesWanted * bytesPerFrame);
+                    int bytesRead = readUpTo(source, buffer, bytesWanted);
+                    int completeFramesRead = bytesRead / bytesPerFrame;
+
+                    if (completeFramesRead <= 0)
+                        break;
+
+                    int sourceOffset = 0;
+
+                    for (int frame = 0; frame < completeFramesRead; frame++)
+                    {
+                        for (int channel = 0; channel < sourceChannelCount; channel++)
+                        {
+                            int sample = readInt32LittleEndian(buffer, sourceOffset);
+                            long magnitude = Math.Abs((long)sample);
+
+                            if (magnitude > channelPeaks[channel])
+                                channelPeaks[channel] = magnitude;
+
+                            sourceOffset += BytesPerSample;
+                        }
+                    }
+
+                    totalFramesRead += completeFramesRead;
+
+                    if (completeFramesRead < framesWanted)
+                        break;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
+            for (int channel = 0; channel < sourceChannelCount; channel++)
+                result[channel] = channelPeaks[channel];
+
+            return result;
+        }
+
+        private static double calculateCenteredRms(
+            int[] source,
+            long startSample,
+            int sampleCount)
+        {
+            if (source == null ||
+                sampleCount <= 0 ||
+                startSample < 0 ||
+                startSample >= source.LongLength)
+            {
+                return 0.0;
+            }
+
+            long availableCount = Math.Min(
+                (long)sampleCount,
+                source.LongLength - startSample);
+
+            if (availableCount <= 0)
+                return 0.0;
+
+            double anchor = source[startSample];
+            double deltaSum = 0.0;
+            double deltaSquareSum = 0.0;
+            long endSample = checked(startSample + availableCount);
+
+            for (long sampleIndex = startSample; sampleIndex < endSample; sampleIndex++)
+            {
+                double delta = source[sampleIndex] - anchor;
+                deltaSum += delta;
+                deltaSquareSum += delta * delta;
+            }
+
+            return finishCenteredRms(deltaSum, deltaSquareSum, availableCount);
+        }
+
+        private static double[] calculateCenteredRmsFromInterleavedStream(
+            Stream source,
+            int sourceChannelCount,
+            int samplesRequested)
+        {
+            double[] result = new double[sourceChannelCount];
+
+            if (samplesRequested <= 0 || sourceChannelCount <= 0)
+                return result;
+
+            int bytesPerFrame = checked(sourceChannelCount * BytesPerSample);
+            int framesPerBuffer = Math.Max(1, DecodeBufferTargetBytes / bytesPerFrame);
+            int bufferBytes = checked(framesPerBuffer * bytesPerFrame);
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(bufferBytes);
+            double[] anchors = new double[sourceChannelCount];
+            double[] deltaSums = new double[sourceChannelCount];
+            double[] deltaSquareSums = new double[sourceChannelCount];
+            int totalFramesRead = 0;
+
+            try
+            {
+                while (totalFramesRead < samplesRequested)
+                {
+                    int framesWanted = Math.Min(
+                        framesPerBuffer,
+                        samplesRequested - totalFramesRead);
+                    int bytesWanted = checked(framesWanted * bytesPerFrame);
+                    int bytesRead = readUpTo(source, buffer, bytesWanted);
+                    int completeFramesRead = bytesRead / bytesPerFrame;
+
+                    if (completeFramesRead <= 0)
+                        break;
+
+                    int sourceOffset = 0;
+
+                    for (int frame = 0; frame < completeFramesRead; frame++)
+                    {
+                        for (int channel = 0; channel < sourceChannelCount; channel++)
+                        {
+                            int sample = readInt32LittleEndian(buffer, sourceOffset);
+
+                            if (totalFramesRead == 0 && frame == 0)
+                                anchors[channel] = sample;
+
+                            double delta = sample - anchors[channel];
+                            deltaSums[channel] += delta;
+                            deltaSquareSums[channel] += delta * delta;
+                            sourceOffset += BytesPerSample;
+                        }
+                    }
+
+                    totalFramesRead += completeFramesRead;
+
+                    if (completeFramesRead < framesWanted)
+                        break;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
+            for (int channel = 0; channel < sourceChannelCount; channel++)
+            {
+                result[channel] = finishCenteredRms(
+                    deltaSums[channel],
+                    deltaSquareSums[channel],
+                    totalFramesRead);
+            }
+
+            return result;
+        }
+
+        private static double finishCenteredRms(
+            double deltaSum,
+            double deltaSquareSum,
+            long sampleCount)
+        {
+            if (sampleCount <= 0)
+                return 0.0;
+
+            double meanDelta = deltaSum / sampleCount;
+            double variance = deltaSquareSum / sampleCount - meanDelta * meanDelta;
+
+            // Floating-point cancellation can produce a tiny negative value for a
+            // nearly flat channel. Its mathematically correct variance is zero.
+            return Math.Sqrt(Math.Max(0.0, variance));
+        }
+
+        private int fillOneChannelFromInterleavedStream(
+            Stream source,
+            int channelIndex,
+            int[] destination,
+            int samplesRequested)
+        {
+            if (samplesRequested <= 0)
+                return 0;
+
+            int bytesPerFrame = checked(channelCount * BytesPerSample);
+            int channelByteOffset = checked(channelIndex * BytesPerSample);
+            int framesPerBuffer = Math.Max(1, DecodeBufferTargetBytes / bytesPerFrame);
+            int bufferBytes = checked(framesPerBuffer * bytesPerFrame);
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(bufferBytes);
+            int totalFramesRead = 0;
+
+            try
+            {
+                while (totalFramesRead < samplesRequested)
+                {
+                    int framesWanted = Math.Min(
+                        framesPerBuffer,
+                        samplesRequested - totalFramesRead);
+
+                    int bytesWanted = checked(framesWanted * bytesPerFrame);
+                    int bytesRead = readUpTo(source, buffer, bytesWanted);
+                    int completeFramesRead = bytesRead / bytesPerFrame;
+
+                    if (completeFramesRead <= 0)
+                        break;
+
+                    int sourceOffset = channelByteOffset;
+
+                    for (int frame = 0; frame < completeFramesRead; frame++)
+                    {
+                        destination[totalFramesRead + frame] =
+                            readInt32LittleEndian(buffer, sourceOffset);
+
+                        sourceOffset += bytesPerFrame;
+                    }
+
+                    totalFramesRead += completeFramesRead;
+
+                    if (completeFramesRead < framesWanted)
+                        break;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
+            return totalFramesRead;
+        }
+
+        private void copyCachedChannels(
+            int[][] source,
+            int[][] destination,
+            int startSecond,
+            int samplesRequested,
+            int sourceSampleRate,
+            int sourceChannelCount,
+            int sourceSamplesPerChannel)
+        {
+            long sourceStartLong = checked((long)startSecond * sourceSampleRate);
+
+            if (sourceStartLong >= sourceSamplesPerChannel)
+                return;
+
+            int sourceStart = (int)sourceStartLong;
+            int samplesToCopy = Math.Min(
+                samplesRequested,
+                sourceSamplesPerChannel - sourceStart);
+
+            if (samplesToCopy <= 0)
+                return;
+
+            for (int channel = 0; channel < sourceChannelCount; channel++)
+            {
+                Array.Copy(
+                    source[channel],
+                    sourceStart,
+                    destination[channel],
+                    0,
+                    samplesToCopy);
+            }
+        }
+
+        private void copyCachedChannel(
+            int[] source,
+            int[] destination,
+            int startSecond,
+            int samplesRequested,
+            int sourceSampleRate)
+        {
+            long sourceStartLong = checked((long)startSecond * sourceSampleRate);
+
+            if (sourceStartLong >= source.Length)
+                return;
+
+            int sourceStart = (int)sourceStartLong;
+            int samplesToCopy = Math.Min(samplesRequested, source.Length - sourceStart);
+
+            if (samplesToCopy > 0)
+                Array.Copy(source, sourceStart, destination, 0, samplesToCopy);
+        }
+
         private long computeSeekPoint(int startSecond)
         {
             long samplesBeforeStart = checked((long)startSecond * sampleRate * channelCount);
-            return checked(samplesBeforeStart * BytesPerSample) + dataStartOffset;
+            return checked(checked(samplesBeforeStart * BytesPerSample) + dataStartOffset);
         }
 
-        /// <summary>
-        /// Validates that a time range request is within legal bounds.
-        /// Throws ArgumentOutOfRangeException if either value is invalid.
-        /// </summary>
-        /// <param name="startSecond">Starting time in seconds.</param>
-        /// <param name="lengthSeconds">Length of time in seconds.</param>
-        private static void validateTimeRange(int startSecond, int lengthSeconds)
+        private void ensureCompleteRead(
+            int startSecond,
+            int lengthSeconds,
+            int expectedCompleteFrames,
+            int actualCompleteFrames)
         {
-            if (startSecond < 0)
-            {
-                throw new ArgumentOutOfRangeException(nameof(startSecond),
-                    $"Start second must be non-negative. Got: {startSecond}.");
-            }
+            if (actualCompleteFrames == expectedCompleteFrames)
+                return;
 
-            if (lengthSeconds <= 0)
-            {
-                throw new ArgumentOutOfRangeException(nameof(lengthSeconds),
-                    $"Length in seconds must be greater than zero. Got: {lengthSeconds}.");
-            }
+            long bytesPerFrame = checked((long)channelCount * BytesPerSample);
+            long expectedBytes = checked((long)expectedCompleteFrames * bytesPerFrame);
+            long actualCompleteFrameBytes = checked((long)actualCompleteFrames * bytesPerFrame);
+
+            throw new EndOfStreamException(
+                $"The ACQ read from '{filePath}' was incomplete. " +
+                $"Seconds {startSecond} through {startSecond + lengthSeconds} require " +
+                $"{expectedCompleteFrames} complete sample frames ({expectedBytes} source bytes), " +
+                $"but only {actualCompleteFrames} complete frames " +
+                $"({actualCompleteFrameBytes} source bytes) were available. " +
+                "The file may be truncated or still growing; no zero-filled EEG data was returned.");
         }
 
-        /// <summary>
-        /// Reads a null-terminated ASCII string from the current reader position,
-        /// stopping at the null byte, end-of-stream, or maxBytes — whichever comes
-        /// first. The maxBytes guard prevents a malformed file with no null terminator
-        /// from consuming the rest of the header as a single garbage label.
-        /// StringBuilder is used to avoid building a temporary byte list and array.
-        /// </summary>
-        /// <param name="reader">Reader positioned at the start of the string.</param>
-        /// <param name="maxBytes">Maximum bytes to read before stopping. Default 256.</param>
-        /// <returns>The decoded ASCII string.</returns>
-        private static string readNullTerminatedAscii(BinaryReader reader, int maxBytes = 256)
+        private static void writeChannelSamples(Stream outputStream, int[] channelData)
         {
-            StringBuilder builder = new StringBuilder();
+            outputStream.Write(MemoryMarshal.AsBytes(channelData.AsSpan()));
+        }
+
+        private static int readUpTo(Stream source, byte[] buffer, int bytesRequested)
+        {
+            int totalRead = 0;
+
+            while (totalRead < bytesRequested)
+            {
+                int bytesRead = source.Read(buffer, totalRead, bytesRequested - totalRead);
+
+                if (bytesRead <= 0)
+                    break;
+
+                totalRead += bytesRead;
+            }
+
+            return totalRead;
+        }
+
+        private static int readInt32LittleEndian(byte[] buffer, int offset)
+        {
+            return buffer[offset] |
+                   (buffer[offset + 1] << 8) |
+                   (buffer[offset + 2] << 16) |
+                   (buffer[offset + 3] << 24);
+        }
+
+        private static string readNullTerminatedAscii(BinaryReader sourceReader, int maxBytes)
+        {
+            StringBuilder builder = new StringBuilder(Math.Min(maxBytes, 64));
             int bytesRead = 0;
 
-            while (bytesRead < maxBytes && reader.BaseStream.Position < reader.BaseStream.Length)
+            while (bytesRead < maxBytes &&
+                   sourceReader.BaseStream.Position < sourceReader.BaseStream.Length)
             {
-                byte value = reader.ReadByte();
+                byte value = sourceReader.ReadByte();
                 bytesRead++;
 
                 if (value == 0)
-                {
                     break;
-                }
 
                 builder.Append((char)value);
             }
@@ -458,70 +1205,97 @@ namespace SzMVC.Models
             return builder.ToString();
         }
 
-        /// <summary>
-        /// Allocates a jagged array for raw sample data.
-        /// </summary>
-        /// <param name="channelCount">Number of channels.</param>
-        /// <param name="samplesPerChannel">Number of samples per channel.</param>
-        /// <returns>A [channel][sample] buffer initialized to zero.</returns>
-        private static int[][] createBuffer(int channelCount, int samplesPerChannel)
+        private static int[][] createBuffer(int channels, int samplesPerChannel)
         {
-            int[][] buffer = new int[channelCount][];
+            int[][] buffer = new int[channels][];
 
-            for (int i = 0; i < channelCount; i++)
-            {
-                buffer[i] = new int[samplesPerChannel];
-            }
+            for (int channel = 0; channel < channels; channel++)
+                buffer[channel] = new int[samplesPerChannel];
 
             return buffer;
         }
 
-        /// <summary>
-        /// Fills a channel/sample buffer from the current reader position.
-        /// ACQ data is interleaved by channel, so the outer loop advances by
-        /// sample and the inner loop reads one value per channel. This maps
-        /// directly onto the file layout and avoids modulo or division to
-        /// recover channel and sample indices from a flat counter.
-        /// </summary>
-        /// <param name="reader">Reader positioned at the first sample.</param>
-        /// <param name="data">Destination buffer indexed as [channel][sample].</param>
-        /// <param name="channelCount">Number of channels in the file.</param>
-        /// <param name="samplesPerChannel">Number of samples per channel to read.</param>
-        /// <param name="endOfFile">Cached file length for bounds checking.</param>
-        private static void fillMultiChannelBuffer(
-            BinaryReader reader,
-            int[][] data,
-            int channelCount,
-            int samplesPerChannel,
-            long endOfFile)
+        private void validateChannelIndex(int channelIndex)
         {
-            for (int s = 0; s < samplesPerChannel; s++)
+            if (channelIndex < 0 || channelIndex >= channelCount)
             {
-                for (int c = 0; c < channelCount; c++)
-                {
-                    if (reader.BaseStream.Position + BytesPerSample > endOfFile)
-                    {
-                        return;
-                    }
-
-                    data[c][s] = reader.ReadInt32();
-                }
+                throw new ArgumentOutOfRangeException(
+                    nameof(channelIndex),
+                    $"Channel index must be between 0 and {channelCount - 1}. Got: {channelIndex}.");
             }
         }
 
-        /// <summary>
-        /// Verifies that a valid ACQ file is currently open before read operations begin.
-        /// </summary>
+        private void validateTimeRange(int startSecond, int lengthSeconds)
+        {
+            if (startSecond < 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(startSecond),
+                    $"Start second must be non-negative. Got: {startSecond}.");
+            }
+
+            if (lengthSeconds <= 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(lengthSeconds),
+                    $"Length in seconds must be greater than zero. Got: {lengthSeconds}.");
+            }
+
+            // Use long arithmetic so an extreme request cannot wrap around and
+            // bypass the recording boundary check.
+            long endSecondExclusive = (long)startSecond + lengthSeconds;
+
+            if (endSecondExclusive > durationSeconds)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(lengthSeconds),
+                    lengthSeconds,
+                    $"Requested time range [{startSecond}, {endSecondExclusive}) " +
+                    $"exceeds the recording duration of {durationSeconds} seconds.");
+            }
+        }
+
         private void ensureOpen()
         {
-            if (!isOpen || stream == null || reader == null)
+            if (!isOpen || (cachedChannelData == null && (stream == null || reader == null)))
             {
                 throw new InvalidOperationException(
-                    $"No ACQ file is currently open. " +
-                    (string.IsNullOrEmpty(filePath)
-                        ? "Call open() before reading."
-                        : $"Last file path was: '{filePath}'."));
+                    "No ACQ file is currently open. Call open() before reading.");
             }
+        }
+
+        private void ensureDiskReaderAvailable()
+        {
+            if (stream == null || reader == null)
+            {
+                throw new InvalidOperationException(
+                    "The ACQ disk reader is unavailable because the file is not open in disk mode.");
+            }
+        }
+
+        private void reopenDiskReaderForRandomAccess()
+        {
+            string currentPath = filePath;
+            releaseFileHandles();
+
+            stream = new FileStream(
+                currentPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                StreamBufferBytes,
+                FileOptions.RandomAccess);
+
+            reader = new BinaryReader(stream, Encoding.ASCII, leaveOpen: true);
+        }
+
+        private void releaseFileHandles()
+        {
+            reader?.Dispose();
+            reader = null;
+
+            stream?.Dispose();
+            stream = null;
         }
     }
 }

@@ -15,8 +15,12 @@
 /// </summary>
 
 using System;
+using System.Buffers;
 using System.Linq;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Input;
@@ -46,35 +50,108 @@ namespace SzMVC.ViewModels
 
         private bool _isSeizureCaptureMode;
 
+        private bool _isSpectrogramChannelSelectionMode;
+
+        private bool _isLightMode;
+
+        private int? _spectrogramChannelIndex;
+
         private int _screenChangeDelaySeconds = 2;
 
         private readonly object _acqReadLock = new();
         private readonly Dictionary<int, RenderedEegWindow> _renderCache = new();
+        private readonly Dictionary<int, Task<RenderedEegWindow?>> _prefetchTasks = new();
+        private int _renderCacheGeneration;
         private int _renderRequestVersion;
         private int? _pendingRenderStartSecond;
+        private int _pendingRenderRequestVersion;
         private CancellationTokenSource? _renderDebounceCts;
+        private CancellationTokenSource _renderGenerationCts = new();
+        private CancellationTokenSource _prefetchCts = new();
+        private int _prefetchGeneration;
+        private string[] _channelLabelsSnapshot = Array.Empty<string>();
+        private double[][] _hourlyAutoZoomFactors = Array.Empty<double[]>();
+        private double _autoZoomDisplayReferenceAmplitude = 1.0;
+        private string? _initializedAcqPath;
+
+        /// <summary>
+        /// Start second and length of the EEG window most recently requested
+        /// through RenderAtSecond. Rendering is asynchronous, so StartSecond and
+        /// WindowSecondsValue lag behind a request until it finishes. Seek
+        /// follow-up logic compares against this requested window instead, so a
+        /// render that is still in flight is not replaced by a block-aligned one.
+        /// </summary>
+        private int _targetWindowStart;
+        private int _targetWindowSeconds;
 
         private const int MaxCachedWindows = 8;
+        private const int DiskRenderDebounceMilliseconds = 35;
+        private const int MemoryRenderDebounceMilliseconds = 8;
+        private const int FastDetectionSnippetsPerPage = 6;
+        private const int FastDetectionSnippetWindowSeconds = 8;
+        private const double DefaultChannelZoomFactor = 1.5;
+        private const double AutoZoomReferenceFactor = 1.5;
+        private const double AutoZoomTargetFillFraction = 0.95;
+        private const double AutoZoomRmsArtifactLimitMultiplier = 6.0;
+
+        // Display-filter settings. The existing suppressor toggle enables this
+        // complete FIR pipeline; when it is off, the plot still receives the
+        // untouched ACQ samples.
+        private const double FirBandpassLowCutoffHz = 0.01;
+        private const double FirBandpassHighCutoffHz = 100.0;
+        private const double FirNotchCenterHz = 60.0;
+        private const double FirNotchStopbandHalfWidthHz = 0.5;
+        private const double FirNotchTransitionWidthHz = 0.5;
+        private const int FirFilterContextSeconds = 50;
+        private const int FirMinimumAnalysisSeconds = 128;
+        private const int FftTwiddleReseedInterval = 256;
+
+        private readonly List<FastDetectionRecord> _fastDetectionRecords = new();
+        private readonly HashSet<int> _temporaryFastDetectionSelectionIds = new();
+        private int _fastDetectionPageIndex;
+        private bool _isFastDetectionMode;
+        private bool _isFastDetectionSelectionReviewMode;
+        private int _fastDetectionReviewIndex;
+        private FastDetectionSnippet[] _fastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
+        private string _fastDetectionStatus = string.Empty;
+        private string _fastDetectionReviewStatus = string.Empty;
+        private int _fastDetectionPageBuildVersion;
+        private CancellationTokenSource? _fastDetectionPageBuildCts;
+
+
+        private sealed class FastDetectionRecord
+        {
+            public int DetectionId { get; }
+            public int ChannelIndex { get; }
+            public int MiddleSecond { get; }
+
+            public FastDetectionRecord(int detectionId, int channelIndex, int middleSecond)
+            {
+                DetectionId = detectionId;
+                ChannelIndex = channelIndex;
+                MiddleSecond = middleSecond;
+            }
+        }
 
         private sealed class RenderedEegWindow
         {
             public int StartSecond { get; }
             public int WindowSeconds { get; }
-            public int SampleRate { get; }
-            public string[] ChannelLabels { get; }
+
+            // Legacy name retained inside the cache model. True now means the
+            // complete 60 Hz notch + 0.01-100 Hz FIR pipeline was applied.
+            public bool IsSixtyHzSuppressed { get; }
             public int[][] ChannelData { get; }
 
             public RenderedEegWindow(
                 int startSecond,
                 int windowSeconds,
-                int sampleRate,
-                string[] channelLabels,
+                bool isSixtyHzSuppressed,
                 int[][] channelData)
             {
                 StartSecond = startSecond;
                 WindowSeconds = windowSeconds;
-                SampleRate = sampleRate;
-                ChannelLabels = channelLabels;
+                IsSixtyHzSuppressed = isSixtyHzSuppressed;
                 ChannelData = channelData;
             }
         }
@@ -91,14 +168,121 @@ namespace SzMVC.ViewModels
             }
         }
 
+        /// <summary>
+        /// Exact seizure range presented to the reviewer before it is saved.
+        /// Times are normalized so these values match the DAT, MP4, and summary row.
+        /// </summary>
+        public sealed class SeizureDetailsRequest
+        {
+            public int ChannelIndex { get; }
+            public int ChannelNumber => ChannelIndex + 1;
+            public string ChannelLabel { get; }
+            public int StartSecond { get; }
+            public int EndSecond { get; }
+            public int DurationSeconds => EndSecond - StartSecond;
+
+            public SeizureDetailsRequest(
+                int channelIndex,
+                string channelLabel,
+                int firstSecond,
+                int secondSecond)
+            {
+                ChannelIndex = channelIndex;
+                ChannelLabel = channelLabel ?? string.Empty;
+                StartSecond = Math.Min(firstSecond, secondSecond);
+                EndSecond = Math.Max(firstSecond, secondSecond);
+            }
+        }
+
+        public sealed class SavedSeizureReviewRow
+        {
+            internal SeizureCaptureService.SavedSeizureRecord SourceRecord { get; }
+
+            /// <summary>
+            /// One-based position in the complete saved-seizure list currently
+            /// displayed in the popup. This is separate from the per-animal
+            /// seizure number stored in the summary file.
+            /// </summary>
+            public int DisplayIndex { get; }
+
+            public string FileName { get; }
+            public string AnimalId { get; }
+            public string SeizureNumber { get; }
+            public string StartSecond { get; }
+            public string EndSecond { get; }
+            public string DurationSeconds { get; }
+            public string SeizureType { get; }
+            public string Notes { get; }
+            public string SnippetFile { get; }
+            public string DatFile { get; }
+            public string DatStatus { get; }
+            public string VideoFile { get; }
+            public string VideoStatus { get; }
+
+            public int StartSecondValue => SourceRecord.StartSecond;
+            public int EndSecondValue => SourceRecord.EndSecond;
+            public int SeizureNumberValue => SourceRecord.SeizureNumber;
+
+            public SavedSeizureReviewRow(SeizureCaptureService.SavedSeizureRecord sourceRecord)
+                : this(sourceRecord, 0)
+            {
+            }
+
+            public SavedSeizureReviewRow(
+                SeizureCaptureService.SavedSeizureRecord sourceRecord,
+                int displayIndex)
+            {
+                SourceRecord = sourceRecord ?? throw new ArgumentNullException(nameof(sourceRecord));
+                DisplayIndex = Math.Max(0, displayIndex);
+
+                FileName = sourceRecord.FileName;
+                AnimalId = sourceRecord.AnimalId;
+                SeizureNumber = sourceRecord.SeizureNumber.ToString(CultureInfo.InvariantCulture);
+                StartSecond = sourceRecord.StartSecond.ToString(CultureInfo.InvariantCulture);
+                EndSecond = sourceRecord.EndSecond.ToString(CultureInfo.InvariantCulture);
+                DurationSeconds = sourceRecord.DurationSeconds.ToString(CultureInfo.InvariantCulture);
+                SeizureType = sourceRecord.SeizureType;
+                Notes = sourceRecord.Notes;
+                SnippetFile = sourceRecord.SnippetFile;
+                DatFile = sourceRecord.DatFile;
+                DatStatus = sourceRecord.DatStatus;
+                VideoFile = sourceRecord.VideoFile;
+                VideoStatus = sourceRecord.VideoStatus;
+            }
+        }
+
         public event Action<int, int>? VideoPointRequested;
-        public event Func<SeizureDetails?>? SeizureDetailsRequested;
+        public event Func<SeizureDetailsRequest, SeizureDetails?>? SeizureDetailsRequested;
+        public event Action<int, int>? ReviewCompletionReached;
+
+        /// <summary>
+        /// Keeps the video-window speed setting synchronized when a keyboard
+        /// shortcut changes the pause between fast-play screens.
+        /// </summary>
+        public event Action<int>? ScreenChangeDelayChanged;
 
         private readonly List<SavedSeizureSelection> _savedSelections = new();
 
+        private bool _reviewCompletionRaised;
+
+        private bool _isReviewProgressEnabled;
+
+        private bool _isReviewCompleted;
+
+        private bool _isSixtyHzSuppressorEnabled;
+
         private SavedSeizureSelection[] _savedSelectionsSnapshot = Array.Empty<SavedSeizureSelection>();
+        private SavedSeizureReviewRow[] _savedSeizureReviewRows = Array.Empty<SavedSeizureReviewRow>();
+        private string _savedSeizureReviewStatus = "Saved Seizures: not loaded.";
 
         public bool PlaybackMarkerRunning => IsPlaying;
+
+        /// <summary>
+        /// The single authoritative playback position for the EEG playhead.
+        /// EEGPlot calls this every rendered frame instead of interpolating with
+        /// a second clock of its own.
+        /// </summary>
+        public Func<double> PlaybackPositionProvider { get; }
 
         public bool IsFastMode => _playback.IsFastMode;
 
@@ -106,7 +290,190 @@ namespace SzMVC.ViewModels
 
         public string SeizureCaptureModeText => IsSeizureCaptureMode ? "Seizure Capture: On" : "Seizure Capture: Off";
 
-        public int PlaybackMarkerDurationSeconds => IsFastMode ? ScreenChangeDelaySeconds : WindowSecondsSetting;
+        public string SpectrogramButtonText
+        {
+            get
+            {
+                if (IsSpectrogramChannelSelectionMode)
+                    return "Cancel Spectrogram Choice";
+
+                if (SpectrogramChannelIndex is int channelIndex)
+                    return $"Hide Spectrogram (Ch {channelIndex + 1})";
+
+                return "Show Spectrogram";
+            }
+        }
+
+        public int RecordingDurationSeconds => _acqReader.durationSeconds;
+
+        /// <summary>
+        /// Startup warning produced by the metadata-only EEG/video duration audit.
+        /// An empty value means every discovered video channel was within the
+        /// configured tolerance; it does not prove that the streams share an
+        /// exact start time or that every rollover was gap-free.
+        /// </summary>
+        public string VideoTimelineWarning { get; private set; } = string.Empty;
+
+        /// <summary>
+        /// True while a seizure summary and its associated DAT/video artifacts
+        /// are being saved. The window uses this to prevent shutdown from
+        /// interrupting an active export.
+        /// </summary>
+        public bool IsSaving => _isSaving;
+
+        /// <summary>
+        /// Current application-controlled display theme. This is initialized to
+        /// false on every launch and is never derived from the operating system.
+        /// </summary>
+        public bool IsLightMode
+        {
+            get => _isLightMode;
+            private set => SetProperty(ref _isLightMode, value);
+        }
+
+        public void SetLightMode(bool isLightMode)
+            => IsLightMode = isLightMode;
+
+        public int CurrentReviewSecond
+        {
+            get
+            {
+                int durationSeconds = _acqReader.durationSeconds;
+
+                if (durationSeconds <= 0)
+                    return 0;
+
+                int currentSecond = _playback.CurrentSecond;
+
+                if (currentSecond <= 0 && PlaybackSecond > 0)
+                    currentSecond = PlaybackSecond;
+
+                if (currentSecond <= 0)
+                    currentSecond = SliderValue;
+
+                return Math.Max(0, Math.Min(currentSecond, durationSeconds));
+            }
+        }
+
+        public bool IsReviewCompleted
+        {
+            get => _isReviewCompleted;
+            private set
+            {
+                if (SetProperty(ref _isReviewCompleted, value))
+                    OnPropertyChanged(nameof(ReviewCompletionText));
+            }
+        }
+
+        public bool IsReviewProgressEnabled
+        {
+            get => _isReviewProgressEnabled;
+            private set => SetProperty(ref _isReviewProgressEnabled, value);
+        }
+
+        public string ReviewCompletionText => IsReviewCompleted ? "Completed" : "Not completed";
+
+        public bool IsSixtyHzSuppressorEnabled
+        {
+            get => _isSixtyHzSuppressorEnabled;
+            set
+            {
+                if (SetProperty(ref _isSixtyHzSuppressorEnabled, value))
+                {
+                    OnPropertyChanged(nameof(SixtyHzSuppressorText));
+                    ClearRenderCache();
+
+                    if (_acqReader.isOpen && !IsFastDetectionMode)
+                        RenderAtSecond(SliderValue, debounce: false);
+
+                    if (IsFastDetectionMode && _fastDetectionRecords.Count > 0)
+                        ApplyFastDetectionPage();
+                }
+            }
+        }
+
+        // Keep the existing binding name so the supplied XAML does not need to
+        // change. The button now controls both requested zero-phase FIR stages.
+        public string SixtyHzSuppressorText => IsSixtyHzSuppressorEnabled
+            ? "EEG FIR Filters: On"
+            : "EEG FIR Filters: Off";
+
+        public bool IsFastDetectionMode
+        {
+            get => _isFastDetectionMode;
+            private set => SetProperty(ref _isFastDetectionMode, value);
+        }
+
+        public FastDetectionSnippet[] FastDetectionSnippets
+        {
+            get => _fastDetectionSnippets;
+            private set => SetProperty(ref _fastDetectionSnippets, value);
+        }
+
+        public string FastDetectionScreenTitle => "Fast Detection";
+
+        public string FastDetectionPageText
+        {
+            get
+            {
+                if (_fastDetectionRecords.Count == 0)
+                    return "No detections loaded.";
+
+                return $"Page {_fastDetectionPageIndex + 1} of {GetFastDetectionPageCount()} ({_fastDetectionRecords.Count} detections)";
+            }
+        }
+
+        public string FastDetectionStatus
+        {
+            get => _fastDetectionStatus;
+            private set => SetProperty(ref _fastDetectionStatus, value);
+        }
+
+        public bool IsFastDetectionSelectionReviewMode
+        {
+            get => _isFastDetectionSelectionReviewMode;
+            private set
+            {
+                if (SetProperty(ref _isFastDetectionSelectionReviewMode, value))
+                    RaiseFastDetectionSelectionPropertiesChanged();
+            }
+        }
+
+        public int FastDetectionSelectedCount => _temporaryFastDetectionSelectionIds.Count;
+
+        public string FastDetectionSelectionText
+        {
+            get
+            {
+                int count = FastDetectionSelectedCount;
+                return count == 1
+                    ? "1 temporarily selected"
+                    : $"{count} temporarily selected";
+            }
+        }
+
+        public string FastDetectionReviewText
+        {
+            get
+            {
+                if (!IsFastDetectionSelectionReviewMode)
+                    return string.Empty;
+
+                IReadOnlyList<FastDetectionRecord> selectedRecords = GetSelectedFastDetectionRecords();
+
+                if (selectedRecords.Count == 0)
+                    return "No temporarily selected detections to review.";
+
+                int displayIndex = Math.Min(_fastDetectionReviewIndex + 1, selectedRecords.Count);
+                return $"Reviewing selected detection {displayIndex} of {selectedRecords.Count} on the normal EEG screen";
+            }
+        }
+
+        public string FastDetectionReviewStatus
+        {
+            get => _fastDetectionReviewStatus;
+            private set => SetProperty(ref _fastDetectionReviewStatus, value);
+        }
 
         /// <summary>
         /// Snapshot of all confirmed seizure selections.
@@ -118,6 +485,18 @@ namespace SzMVC.ViewModels
         {
             get => _savedSelectionsSnapshot;
             private set => SetProperty(ref _savedSelectionsSnapshot, value);
+        }
+
+        public SavedSeizureReviewRow[] SavedSeizureReviewRows
+        {
+            get => _savedSeizureReviewRows;
+            private set => SetProperty(ref _savedSeizureReviewRows, value);
+        }
+
+        public string SavedSeizureReviewStatus
+        {
+            get => _savedSeizureReviewStatus;
+            private set => SetProperty(ref _savedSeizureReviewStatus, value);
         }
 
         private int _playbackSecond;
@@ -155,15 +534,17 @@ namespace SzMVC.ViewModels
         public int SliderValue
         {
             get => _sliderValue;
-            set
-            {
-                int newValue = ClampWindowStart(value);
+            set => SetSliderValue(value, debounceRender: true);
+        }
 
-                if (SetProperty(ref _sliderValue, newValue))
-                {
-                    RenderAtSecond(newValue);
-                    _playback.Seek(newValue);
-                }
+        private void SetSliderValue(int value, bool debounceRender)
+        {
+            int newValue = ClampWindowStart(value);
+
+            if (SetProperty(ref _sliderValue, newValue))
+            {
+                RenderAtSecond(newValue, debounceRender);
+                _playback.Seek(newValue);
             }
         }
 
@@ -238,7 +619,7 @@ namespace SzMVC.ViewModels
             private set => SetProperty(ref _windowSecondsValue, value);
         }
 
-        private string _captureStatus = "Click a channel to mark seizure start.";
+        private string _captureStatus = "Turn on Seizure Capture, then click and drag across one channel.";
         /// <summary>
         /// Human-readable status message for the seizure capture workflow.
         /// Updated at every stage: first click, second click, save success, error.
@@ -252,7 +633,7 @@ namespace SzMVC.ViewModels
 
         private int? _selectionStartSecond;
         /// <summary>
-        /// Absolute second of the first capture click.
+        /// Absolute second bin at the first edge of the active selection.
         /// null when no selection is active. Bound to EEGPlot.SelectionStartSecond.
         /// </summary>
         public int? SelectionStartSecond
@@ -263,8 +644,9 @@ namespace SzMVC.ViewModels
 
         private int? _selectionEndSecond;
         /// <summary>
-        /// Absolute second of the second capture click.
-        /// null while waiting for it — view draws a single line instead of a box.
+        /// Absolute second bin at the other edge of the active selection. The
+        /// bin is inclusive; the save workflow converts it to an exclusive end.
+        /// null while waiting for the second click in the compatibility path.
         /// </summary>
         public int? SelectionEndSecond
         {
@@ -294,17 +676,75 @@ namespace SzMVC.ViewModels
             private set => SetProperty(ref _highlightedChannelIndex, value);
         }
 
-        private double[] _channelZoomFactors = CreateDefaultChannelZoomFactors();
         /// <summary>
-        /// Per-channel display zoom factors. Index 0 controls channel 1.
-        /// These values only affect EEGPlot rendering; they do not modify raw data
-        /// or saved seizure files.
+        /// True after the user presses Show Spectrogram and before a channel row
+        /// is clicked. While this is true, the next normal plot click selects the
+        /// spectrogram channel instead of jumping the video.
+        /// </summary>
+        public bool IsSpectrogramChannelSelectionMode
+        {
+            get => _isSpectrogramChannelSelectionMode;
+            private set
+            {
+                if (SetProperty(ref _isSpectrogramChannelSelectionMode, value))
+                    OnPropertyChanged(nameof(SpectrogramButtonText));
+            }
+        }
+
+        /// <summary>
+        /// Zero-based channel displayed in the dedicated spectrogram layout.
+        /// The heat map fills the upper plot and that channel's EEG trace is
+        /// retained below it. null means all rows use the normal EEG layout.
+        /// </summary>
+        public int? SpectrogramChannelIndex
+        {
+            get => _spectrogramChannelIndex;
+            private set
+            {
+                if (SetProperty(ref _spectrogramChannelIndex, value))
+                    OnPropertyChanged(nameof(SpectrogramButtonText));
+            }
+        }
+
+        private double[] _channelZoomFactors = Array.Empty<double>();
+        private bool[] _channelVisibility = Array.Empty<bool>();
+        private bool _allowChannelOverlap;
+
+        /// <summary>
+        /// Per-channel display zoom factors. Index 0 controls channel 1. When
+        /// an ACQ is open, the final array element carries the shared RMS-limited
+        /// amplitude reference used by EEGPlot; it is not a channel or slider.
+        /// These values only affect rendering and never modify raw or saved data.
         /// </summary>
         public double[] ChannelZoomFactors
         {
             get => _channelZoomFactors;
             private set => SetProperty(ref _channelZoomFactors, value);
         }
+
+        /// <summary>
+        /// Display visibility for physical ACQ channels. Indexes always match the
+        /// original channel indexes in ChannelData; hidden rows are only omitted by EEGPlot.
+        /// </summary>
+        public bool[] ChannelVisibility
+        {
+            get => _channelVisibility;
+            private set => SetProperty(ref _channelVisibility, value);
+        }
+
+        /// <summary>
+        /// When true, visible normal-EEG traces may cross into neighboring visible
+        /// rows and ordinary row divider lines are suppressed.
+        /// </summary>
+        public bool AllowChannelOverlap
+        {
+            get => _allowChannelOverlap;
+            private set => SetProperty(ref _allowChannelOverlap, value);
+        }
+
+        // Compatibility-only raw-mode surface for unprovided legacy XAML.
+        // There is no normalization state or normalized render path.
+        public bool UseSignalNormalization => false;
 
         public bool IsSeizureCaptureMode
         {
@@ -324,7 +764,7 @@ namespace SzMVC.ViewModels
                 if (SetProperty(ref _screenChangeDelaySeconds, Math.Max(1, value)))
                 {
                     _playback.SetScreenChangeDelay(_screenChangeDelaySeconds);
-                    OnPropertyChanged(nameof(PlaybackMarkerDurationSeconds));
+                    ScreenChangeDelayChanged?.Invoke(_screenChangeDelaySeconds);
                 }
             }
         }
@@ -343,7 +783,6 @@ namespace SzMVC.ViewModels
                     ClearRenderCache();
 
                     SliderMaximum = Math.Max(0, _acqReader.durationSeconds - WindowSecondsSetting);
-                    OnPropertyChanged(nameof(PlaybackMarkerDurationSeconds));
 
                     if (SliderValue > SliderMaximum)
                         SliderValue = SliderMaximum;
@@ -371,7 +810,51 @@ namespace SzMVC.ViewModels
         /// </summary>
         public ICommand CapturePointCommand { get; }
 
+        /// <summary>Starts a click-and-drag seizure selection.</summary>
+        public ICommand CaptureDragStartCommand { get; }
+
+        /// <summary>Updates the visible seizure box while the mouse is being dragged.</summary>
+        public ICommand CaptureDragUpdateCommand { get; }
+
+        /// <summary>Finishes the drag selection and opens the seizure details dialog.</summary>
+        public ICommand CaptureDragCompleteCommand { get; }
+
         public ICommand ToggleSeizureCaptureModeCommand { get; }
+
+        public ICommand ToggleSpectrogramCommand { get; }
+
+        /// <summary>Global Right Arrow behavior for normal and fast playback modes.</summary>
+        public ICommand RightArrowHotKeyCommand { get; }
+
+        /// <summary>Global Left Arrow behavior for normal and fast playback modes.</summary>
+        public ICommand LeftArrowHotKeyCommand { get; }
+
+        /// <summary>Global Up Arrow behavior for switching between normal and fast time.</summary>
+        public ICommand UpArrowHotKeyCommand { get; }
+
+        /// <summary>Global Down Arrow behavior for play/pause.</summary>
+        public ICommand DownArrowHotKeyCommand { get; }
+
+        public ICommand FastDetectionPreviousPageCommand { get; }
+
+        public ICommand FastDetectionNextPageCommand { get; }
+
+        public ICommand ExitFastDetectionModeCommand { get; }
+
+        public ICommand ToggleFastDetectionSelectionCommand { get; }
+
+        public ICommand ReviewFastDetectionSelectionsCommand { get; }
+
+        public ICommand FastDetectionSelectedPreviousCommand { get; }
+
+        public ICommand FastDetectionSelectedNextCommand { get; }
+
+        public ICommand BackToFastDetectionListCommand { get; }
+
+        public ICommand ExitFastDetectionReviewCommand { get; }
+
+
+        public ICommand SaveFastDetectionCandidateCommand { get; }
 
         /// <summary>
         /// Constructs the ViewModel with injected Model dependencies.
@@ -385,26 +868,79 @@ namespace SzMVC.ViewModels
         {
             _acqReader = acqReader ?? throw new ArgumentNullException(nameof(acqReader));
             _playback = playback ?? throw new ArgumentNullException(nameof(playback));
+            PlaybackPositionProvider = _playback.GetCurrentPositionSeconds;
             _playback.SetScreenChangeDelay(ScreenChangeDelaySeconds);
             _playback.StepSeconds = Math.Max(1, WindowSecondsSetting);
             _playback.SetWindowSeconds(WindowSecondsSetting);
 
             // Service depends on _acqReader — initialise before commands.
-            _seizureCaptureService = new SeizureCaptureService(_acqReader);
+            _seizureCaptureService = new SeizureCaptureService(_acqReader, _acqReadLock);
 
             // Wire commands to their private implementation methods.
             SkipBackwardCommand = new RelayCommand(SkipBackward);
             SkipForwardCommand = new RelayCommand(SkipForward);
             TogglePlaybackCommand = new RelayCommand(TogglePlayback);
             CapturePointCommand = new RelayCommand<SeizureCapturePoint>(CapturePoint, CanAcceptPlotClick);
+            CaptureDragStartCommand = new RelayCommand<SeizureCapturePoint>(
+                StartCaptureDrag,
+                CanStartCaptureDrag);
+            CaptureDragUpdateCommand = new RelayCommand<SeizureCapturePoint>(
+                UpdateCaptureDrag,
+                CanUpdateCaptureDrag);
+            CaptureDragCompleteCommand = new RelayCommand<SeizureCapturePoint>(
+                CompleteCaptureDrag,
+                CanCompleteCaptureDrag);
             ToggleSeizureCaptureModeCommand = new RelayCommand(
                 ToggleSeizureCaptureMode,
                 CanToggleSeizureCaptureMode);
 
+            ToggleSpectrogramCommand = new RelayCommand(
+                ToggleSpectrogram,
+                CanToggleSpectrogram);
+
+            RightArrowHotKeyCommand = new RelayCommand(HandleRightArrowHotKey);
+            LeftArrowHotKeyCommand = new RelayCommand(HandleLeftArrowHotKey);
+            UpArrowHotKeyCommand = new RelayCommand(HandleUpArrowHotKey);
+            DownArrowHotKeyCommand = new RelayCommand(HandleDownArrowHotKey);
+
+            FastDetectionPreviousPageCommand = new RelayCommand(
+                FastDetectionPreviousPage,
+                CanMoveFastDetectionPrevious);
+
+            FastDetectionNextPageCommand = new RelayCommand(
+                FastDetectionNextPage,
+                CanMoveFastDetectionNext);
+
+            ExitFastDetectionModeCommand = new RelayCommand(ExitFastDetectionMode);
+
+            ToggleFastDetectionSelectionCommand = new RelayCommand<FastDetectionSnippet>(
+                ToggleFastDetectionSelection,
+                CanToggleFastDetectionSelection);
+
+            ReviewFastDetectionSelectionsCommand = new RelayCommand(
+                StartFastDetectionSelectionReview,
+                CanReviewFastDetectionSelections);
+
+            FastDetectionSelectedPreviousCommand = new RelayCommand(
+                FastDetectionSelectedPrevious,
+                CanMoveFastDetectionSelectedPrevious);
+
+            FastDetectionSelectedNextCommand = new RelayCommand(
+                FastDetectionSelectedNext,
+                CanMoveFastDetectionSelectedNext);
+
+            BackToFastDetectionListCommand = new RelayCommand(BackToFastDetectionList);
+
+            ExitFastDetectionReviewCommand = new RelayCommand(ExitFastDetectionReview);
+            SaveFastDetectionCandidateCommand = new RelayCommand(
+                SaveCurrentFastDetectionCandidate,
+                CanSaveFastDetectionCandidate);
+
             // Subscribe to the shared playback clock.
-            // Update _sliderValue directly (bypassing the setter's Seek call)
-            // because the clock is already at the correct position.
+            // Tick and PositionChanged both publish where the clock already is.
+            // Seeked means the reviewer asked to be somewhere else.
             _playback.Tick += (_, second) => SyncPlaybackTick(second);
+            _playback.PositionChanged += (_, second) => SyncPlaybackPosition(second);
             _playback.Seeked += (_, second) => SyncPlaybackSeek(second);
 
             ToggleSpeedCommand = new RelayCommand(ToggleSpeed);
@@ -413,25 +949,12 @@ namespace SzMVC.ViewModels
             {
                 OnPropertyChanged(nameof(IsFastMode));
                 OnPropertyChanged(nameof(SpeedText));
-                OnPropertyChanged(nameof(PlaybackMarkerDurationSeconds));
             };
 
             _playback.PlaybackStateChanged += (_, __) =>
             {
                 IsPlaying = _playback.IsPlaying;
-
-                if (IsPlaying)
-                {
-                    IsSeizureCaptureMode = false;
-                    _pendingCaptureStart = null;
-                    ClearSelection();
-
-                    // Do not clear HighlightedChannelIndex here. A normal video
-                    // channel click can start playback from paused, and the
-                    // selected channel should remain highlighted in that case.
-                    CaptureStatus = "Playback is running. Pause before marking a seizure.";
-                }
-
+                CheckReviewCompletion();
                 CommandManager.InvalidateRequerySuggested();
             };
         }
@@ -441,29 +964,963 @@ namespace SzMVC.ViewModels
         /// Must be called once after construction, before the window is shown.
         /// </summary>
         /// <param name="acqPath">Full path to the .acq file to open.</param>
-        public void Initialize(string acqPath)
+        /// <param name="reportStartupProgress">
+        /// Optional startup-only status callback. It reports the operation
+        /// currently running without changing the loading sequence.
+        /// </param>
+        public void Initialize(
+            string acqPath,
+            Action<string, int>? reportStartupProgress = null)
         {
-            _acqReader.open(acqPath);
+            if (_isSaving)
+            {
+                throw new InvalidOperationException(
+                    "Wait for the current seizure save to finish before opening another recording.");
+            }
+
+            reportStartupProgress?.Invoke("Preparing the EEG workspace...", 22);
+
+            string fullAcqPath = Path.GetFullPath(acqPath);
+            CancelFastDetectionPageBuild();
+            bool isSameRecording = string.Equals(
+                _initializedAcqPath,
+                fullAcqPath,
+                StringComparison.OrdinalIgnoreCase);
+
+            // VideoWindowViewModel is initialized first and may already have supplied
+            // display settings. Preserve those arrays while reopening the ACQ here.
+            double[] requestedZoomFactors = ChannelZoomFactors;
+            bool[] requestedVisibility = isSameRecording
+                ? ChannelVisibility
+                : Array.Empty<bool>();
+
+            // Invalidate every render from a previously opened file before its
+            // sample arrays and metadata can be replaced.
+            ClearRenderCache();
+
+            // Never pair samples from the prior recording with the incoming
+            // recording's labels while the first new window is being prepared.
+            ChannelData = Array.Empty<int[]>();
+            ChannelLabels = Array.Empty<string>();
+            SampleRate = 0;
+            StartSecond = 0;
+            WindowSecondsValue = 0;
+            ResetTargetWindowToDisplayed();
+            _hourlyAutoZoomFactors = Array.Empty<double[]>();
+            _autoZoomDisplayReferenceAmplitude = 1.0;
+            ClearSelection();
+            ClearHighlightedChannel();
+
+            reportStartupProgress?.Invoke("Reading acquisition data...", 30);
+
+            lock (_acqReadLock)
+                _acqReader.open(fullAcqPath);
+
+            reportStartupProgress?.Invoke("Loading channel metadata...", 54);
+            _channelLabelsSnapshot = _acqReader.channelLabels.ToArray();
+            ChannelLabels = _channelLabelsSnapshot;
+            SampleRate = _acqReader.sampleRate;
+
+            reportStartupProgress?.Invoke("Analyzing hourly signal levels...", 60);
+            _hourlyAutoZoomFactors = BuildHourlyAutoZoomFactors();
+
+            // Reset the bounded video caches for this recording, but do not run
+            // ffprobe here. The window starts the audit asynchronously after the
+            // application is visible, so a large/network video set cannot block
+            // the WPF dispatcher during startup.
+            reportStartupProgress?.Invoke("Preparing video services...", 73);
+            VideoSnippetExportService.PrepareSession(fullAcqPath);
+            VideoTimelineWarning = string.Empty;
+
+            reportStartupProgress?.Invoke("Applying channel display settings...", 82);
+            SetChannelZoomFactors(requestedZoomFactors);
+            SetChannelVisibility(requestedVisibility);
+            _initializedAcqPath = fullAcqPath;
+            _reviewCompletionRaised = false;
+            IsReviewCompleted = false;
+            IsSpectrogramChannelSelectionMode = false;
+            SpectrogramChannelIndex = null;
 
             _playback.SetDuration(_acqReader.durationSeconds);
-            ClearRenderCache();
+            _playback.SetWindowStart(0);
 
             SliderMaximum = Math.Max(0, _acqReader.durationSeconds - WindowSecondsSetting);
             PlaybackSecond = 0;
 
+            reportStartupProgress?.Invoke("Loading saved seizure annotations...", 88);
             LoadSavedSelectionsFromDisk();
+            RefreshSavedSeizureReviewRows();
 
-            SliderValue = 0;
-            RenderAtSecond(0);
+            if (!string.IsNullOrWhiteSpace(_acqReader.sampleRateWarning))
+                CaptureStatus = $"{_acqReader.sampleRateWarning} {CaptureStatus}";
+
+            reportStartupProgress?.Invoke("Rendering the first EEG window...", 94);
+            UpdateSliderValueWithoutSeeking(0);
+            _playback.Seek(0);
+            RenderInitialWindowSynchronously();
+            reportStartupProgress?.Invoke("Finalizing playback state...", 97);
+        }
+
+        /// <summary>
+        /// Probes and caches the video timelines without blocking the caller's
+        /// synchronization context. MainWindow starts this after startup has
+        /// completed and can display the returned warning when it becomes ready.
+        /// </summary>
+        public async Task<string> AuditVideoTimelinesAfterStartupAsync()
+        {
+            string? acqPath = _initializedAcqPath;
+
+            if (string.IsNullOrWhiteSpace(acqPath) || !_acqReader.isOpen)
+                return string.Empty;
+
+            string warning = await AuditVideoTimelinesAfterAcqLoadAsync(
+                    acqPath,
+                    _acqReader.durationSeconds)
+                .ConfigureAwait(false);
+
+            // Initialize is documented as a one-time operation, but retain this
+            // guard so a stale audit cannot publish a warning for another file.
+            if (string.Equals(
+                    _initializedAcqPath,
+                    acqPath,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                VideoTimelineWarning = warning;
+            }
+
+            return warning;
+        }
+
+        private static async Task<string> AuditVideoTimelinesAfterAcqLoadAsync(
+            string acqPath,
+            int eegDurationSeconds)
+        {
+            try
+            {
+                VideoSnippetExportService.PrepareSession(acqPath);
+                ChannelVideoCatalog catalog = await Task.Run(
+                        () => ChannelVideoCatalog.FromAcqPath(acqPath))
+                    .ConfigureAwait(false);
+                VideoSnippetExportService.VideoTimelineAuditResult audit =
+                    await VideoSnippetExportService.AuditVideoTimelinesAsync(
+                        acqPath,
+                        catalog,
+                        eegDurationSeconds)
+                    .ConfigureAwait(false);
+
+                string warning = audit.CreateWarningMessage();
+
+                if (string.IsNullOrWhiteSpace(warning))
+                {
+                    Trace.TraceInformation(
+                        "EEG/video duration audit passed for {0} video channel(s) " +
+                        "with a ±{1:0.###} second threshold.",
+                        audit.Channels.Count,
+                        audit.WarningThresholdSeconds);
+                }
+                else
+                {
+                    Trace.TraceWarning(warning);
+                }
+
+                return warning;
+            }
+            catch (Exception ex)
+            {
+                // EEG review remains usable if video tools are unavailable.
+                // A later export retries and returns its detailed error to the UI.
+                Trace.TraceWarning($"Background video timeline audit failed: {ex.Message}");
+                return
+                    "The EEG/video duration check could not be completed, " +
+                    "so video synchronization has not been verified.\n\n" +
+                    ex.Message +
+                    "\n\nSpot-check a known event near the end of this recording " +
+                    "before relying on late-recording video alignment or exported clips.";
+            }
+        }
+
+        public void JumpToReviewProgress(double completePercent)
+        {
+            if (!_acqReader.isOpen || _acqReader.durationSeconds <= 0)
+                return;
+
+            if (double.IsNaN(completePercent) || double.IsInfinity(completePercent) || completePercent <= 0)
+                return;
+
+            double clampedPercent = Math.Max(0.0, Math.Min(100.0, completePercent));
+            int targetSecond = (int)Math.Round(_acqReader.durationSeconds * clampedPercent / 100.0);
+            targetSecond = Math.Max(0, Math.Min(targetSecond, _acqReader.durationSeconds));
+
+            IsFastDetectionMode = false;
+            IsFastDetectionSelectionReviewMode = false;
+            FastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
+            IsSpectrogramChannelSelectionMode = false;
+            ClearSelection();
+
+            int windowStart = GetSeekWindowStart(targetSecond);
+            UpdateSliderValueWithoutSeeking(windowStart);
+            RenderAtSecond(windowStart, debounce: false);
+            _playback.Seek(targetSecond);
+            PlaybackSecond = targetSecond;
+
+            CaptureStatus =
+                $"Resumed previous review position: {clampedPercent:0.###}% complete ({targetSecond}s).";
+
+            CommandManager.InvalidateRequerySuggested();
+        }
+
+        public void SetReviewCompletionStatus(bool isCompleted)
+        {
+            IsReviewCompleted = isCompleted;
+            _reviewCompletionRaised = isCompleted;
+        }
+
+        public void SetReviewProgressEnabled(bool isEnabled)
+        {
+            IsReviewProgressEnabled = isEnabled;
+        }
+
+        public void EnterFastDetectionMode()
+        {
+            if (!_acqReader.isOpen)
+            {
+                FastDetectionStatus = "Open an ACQ file before using fast detection.";
+                return;
+            }
+
+            _playback.Pause();
+            IsPlaying = _playback.IsPlaying;
+
+            IsSeizureCaptureMode = false;
+            IsSpectrogramChannelSelectionMode = false;
+            _pendingCaptureStart = null;
+            ClearSelection();
+            ClearHighlightedChannel();
+
+            IsFastDetectionMode = true;
+            IsFastDetectionSelectionReviewMode = false;
+            CancelFastDetectionPageBuild();
+            _fastDetectionPageIndex = 0;
+            _fastDetectionReviewIndex = 0;
+            _fastDetectionRecords.Clear();
+            _temporaryFastDetectionSelectionIds.Clear();
+            FastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
+            FastDetectionReviewStatus = string.Empty;
+            RaiseFastDetectionSelectionPropertiesChanged();
+
+            try
+            {
+                string detectionPath = FindFastDetectionFile();
+                _fastDetectionRecords.AddRange(LoadFastDetectionRecords(detectionPath));
+
+                if (_fastDetectionRecords.Count == 0)
+                {
+                    FastDetectionStatus = $"No valid detections were found in: {detectionPath}";
+                    RaiseFastDetectionPagePropertiesChanged();
+                    CommandManager.InvalidateRequerySuggested();
+                    return;
+                }
+
+                FastDetectionStatus = $"Loaded {_fastDetectionRecords.Count} detection(s) from: {detectionPath}";
+                ApplyFastDetectionPage();
+            }
+            catch (Exception ex)
+            {
+                FastDetectionStatus = $"Could not load fast detection file: {ex.Message}";
+                FastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
+                RaiseFastDetectionPagePropertiesChanged();
+            }
+
+            CommandManager.InvalidateRequerySuggested();
+        }
+
+        private void ExitFastDetectionMode()
+        {
+            CancelFastDetectionPageBuild();
+            IsFastDetectionMode = false;
+            IsFastDetectionSelectionReviewMode = false;
+            FastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
+            CaptureStatus = "Seizure capture off. Click EEG signal to jump video.";
+            RenderAtSecond(SliderValue);
+            CommandManager.InvalidateRequerySuggested();
+        }
+
+        private void FastDetectionPreviousPage()
+        {
+            if (!CanMoveFastDetectionPrevious())
+                return;
+
+            _fastDetectionPageIndex--;
+            ApplyFastDetectionPage();
+        }
+
+        private void FastDetectionNextPage()
+        {
+            if (!CanMoveFastDetectionNext())
+                return;
+
+            _fastDetectionPageIndex++;
+            ApplyFastDetectionPage();
+        }
+
+        private bool CanMoveFastDetectionPrevious()
+            => IsFastDetectionMode && !IsFastDetectionSelectionReviewMode && _fastDetectionPageIndex > 0;
+
+        private bool CanMoveFastDetectionNext()
+            => IsFastDetectionMode && !IsFastDetectionSelectionReviewMode && _fastDetectionPageIndex + 1 < GetFastDetectionPageCount();
+
+        private int GetFastDetectionPageCount()
+        {
+            if (_fastDetectionRecords.Count == 0)
+                return 0;
+
+            return (_fastDetectionRecords.Count + FastDetectionSnippetsPerPage - 1) / FastDetectionSnippetsPerPage;
+        }
+
+        private void RaiseFastDetectionPagePropertiesChanged()
+        {
+            OnPropertyChanged(nameof(FastDetectionPageText));
+            RaiseFastDetectionSelectionPropertiesChanged();
+        }
+
+        private void RaiseFastDetectionSelectionPropertiesChanged()
+        {
+            OnPropertyChanged(nameof(FastDetectionSelectedCount));
+            OnPropertyChanged(nameof(FastDetectionSelectionText));
+            OnPropertyChanged(nameof(FastDetectionReviewText));
+            CommandManager.InvalidateRequerySuggested();
+        }
+
+        private async void ApplyFastDetectionPage()
+        {
+            int startIndex = _fastDetectionPageIndex * FastDetectionSnippetsPerPage;
+            FastDetectionRecord[] records = _fastDetectionRecords
+                .Skip(startIndex)
+                .Take(FastDetectionSnippetsPerPage)
+                .ToArray();
+
+            int duration = _acqReader.durationSeconds;
+            int channelCount = _acqReader.channelCount;
+            int sampleRate = SampleRate;
+            bool suppressSixtyHz = IsSixtyHzSuppressorEnabled;
+            string[] labels = _channelLabelsSnapshot;
+            HashSet<int> selectedIds = new HashSet<int>(
+                _temporaryFastDetectionSelectionIds);
+
+            int requestVersion = Interlocked.Increment(
+                ref _fastDetectionPageBuildVersion);
+
+            CancellationTokenSource? previousCts = _fastDetectionPageBuildCts;
+            CancellationTokenSource cts = new CancellationTokenSource();
+            _fastDetectionPageBuildCts = cts;
+            previousCts?.Cancel();
+
+            // Page number/buttons can update immediately while sample copying
+            // and optional filtering happen away from the dispatcher.
+            RaiseFastDetectionPagePropertiesChanged();
+            MarkReviewCompleteIfLastFastDetectionPage();
+
+            try
+            {
+                FastDetectionSnippet[] snippets = await Task.Run(() =>
+                {
+                    List<FastDetectionSnippet> built =
+                        new List<FastDetectionSnippet>(records.Length);
+
+                    foreach (FastDetectionRecord record in records)
+                    {
+                        cts.Token.ThrowIfCancellationRequested();
+                        FastDetectionSnippet? snippet = TryCreateFastDetectionSnippet(
+                            record,
+                            duration,
+                            channelCount,
+                            sampleRate,
+                            suppressSixtyHz,
+                            labels,
+                            selectedIds,
+                            cts.Token);
+
+                        if (snippet != null)
+                            built.Add(snippet);
+                    }
+
+                    return built.ToArray();
+                }, cts.Token);
+
+                if (cts.IsCancellationRequested ||
+                    requestVersion != _fastDetectionPageBuildVersion ||
+                    !IsFastDetectionMode)
+                {
+                    return;
+                }
+
+                FastDetectionSnippets = snippets;
+                RaiseFastDetectionPagePropertiesChanged();
+            }
+            catch (OperationCanceledException)
+            {
+                // A newer page/filter/selection request superseded this work.
+            }
+            catch (Exception ex)
+            {
+                if (requestVersion == _fastDetectionPageBuildVersion)
+                {
+                    FastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
+                    FastDetectionStatus = $"Could not prepare fast detection page: {ex.Message}";
+                    RaiseFastDetectionPagePropertiesChanged();
+                }
+            }
+            finally
+            {
+                if (ReferenceEquals(_fastDetectionPageBuildCts, cts))
+                    _fastDetectionPageBuildCts = null;
+
+                cts.Dispose();
+            }
+        }
+
+        private FastDetectionSnippet? TryCreateFastDetectionSnippet(
+            FastDetectionRecord record,
+            int duration,
+            int channelCount,
+            int sampleRate,
+            bool suppressSixtyHz,
+            IReadOnlyList<string> labels,
+            ISet<int> selectedIds,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (record.ChannelIndex < 0 || record.ChannelIndex >= channelCount)
+                return null;
+
+            if (duration <= 0)
+                return null;
+
+            int halfWindow = FastDetectionSnippetWindowSeconds / 2;
+            int startSecond = Math.Max(0, record.MiddleSecond - halfWindow);
+            int endSecond = Math.Min(duration, startSecond + FastDetectionSnippetWindowSeconds);
+
+            if (endSecond - startSecond < FastDetectionSnippetWindowSeconds)
+                startSecond = Math.Max(0, endSecond - FastDetectionSnippetWindowSeconds);
+
+            int lengthSeconds = endSecond - startSecond;
+            if (lengthSeconds <= 0)
+                return null;
+
+            string label = EegLabel.Resolve(labels, record.ChannelIndex);
+            int[] displaySamples = suppressSixtyHz
+                ? ReadFirFilteredChannel(
+                    record.ChannelIndex,
+                    startSecond,
+                    lengthSeconds,
+                    sampleRate,
+                    cancellationToken)
+                : ReadAcqChannel(
+                    record.ChannelIndex,
+                    startSecond,
+                    lengthSeconds);
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            return new FastDetectionSnippet(
+                record.DetectionId,
+                record.ChannelIndex,
+                label,
+                record.MiddleSecond,
+                startSecond,
+                endSecond,
+                sampleRate,
+                displaySamples,
+                selectedIds.Contains(record.DetectionId));
+        }
+
+        private void CancelFastDetectionPageBuild()
+        {
+            Interlocked.Increment(ref _fastDetectionPageBuildVersion);
+            _fastDetectionPageBuildCts?.Cancel();
+        }
+
+        private bool CanToggleFastDetectionSelection(FastDetectionSnippet snippet)
+            => snippet != null && IsFastDetectionMode && !IsFastDetectionSelectionReviewMode && !_isSaving;
+
+        private void ToggleFastDetectionSelection(FastDetectionSnippet snippet)
+        {
+            if (snippet == null)
+                return;
+
+            if (_temporaryFastDetectionSelectionIds.Contains(snippet.DetectionId))
+            {
+                _temporaryFastDetectionSelectionIds.Remove(snippet.DetectionId);
+                FastDetectionReviewStatus = $"Unselected Ch {snippet.ChannelNumber} ({snippet.ChannelLabel}) at {snippet.MiddleSecond}s.";
+            }
+            else
+            {
+                _temporaryFastDetectionSelectionIds.Add(snippet.DetectionId);
+                FastDetectionReviewStatus = $"Temporarily selected Ch {snippet.ChannelNumber} ({snippet.ChannelLabel}) at {snippet.MiddleSecond}s.";
+            }
+
+            ApplyFastDetectionPage();
+            RaiseFastDetectionSelectionPropertiesChanged();
+        }
+
+        private bool CanReviewFastDetectionSelections()
+            => IsFastDetectionMode && !IsFastDetectionSelectionReviewMode && FastDetectionSelectedCount > 0 && !_isSaving;
+
+        private void StartFastDetectionSelectionReview()
+        {
+            IReadOnlyList<FastDetectionRecord> selectedRecords = GetSelectedFastDetectionRecords();
+
+            if (selectedRecords.Count == 0)
+            {
+                FastDetectionReviewStatus = "No detections have been temporarily selected yet.";
+                RaiseFastDetectionSelectionPropertiesChanged();
+                return;
+            }
+
+            // Review happens on the normal EEG screen. Temporary selections are not written to disk.
+            CancelFastDetectionPageBuild();
+            IsFastDetectionMode = false;
+            FastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
+            IsFastDetectionSelectionReviewMode = true;
+            _fastDetectionReviewIndex = 0;
+            ShowCurrentFastDetectionReviewCandidate();
+        }
+
+        private bool CanMoveFastDetectionSelectedPrevious()
+            => IsFastDetectionSelectionReviewMode && GetSelectedFastDetectionRecords().Count > 1 && !_isSaving;
+
+        private bool CanMoveFastDetectionSelectedNext()
+            => IsFastDetectionSelectionReviewMode && GetSelectedFastDetectionRecords().Count > 1 && !_isSaving;
+
+        private void FastDetectionSelectedPrevious()
+        {
+            IReadOnlyList<FastDetectionRecord> selectedRecords = GetSelectedFastDetectionRecords();
+
+            if (selectedRecords.Count == 0)
+                return;
+
+            // Wrap around so the reviewer can always move backward,
+            // even from the first candidate.
+            _fastDetectionReviewIndex = (_fastDetectionReviewIndex - 1 + selectedRecords.Count) % selectedRecords.Count;
+            ShowCurrentFastDetectionReviewCandidate();
+        }
+
+        private void FastDetectionSelectedNext()
+        {
+            IReadOnlyList<FastDetectionRecord> selectedRecords = GetSelectedFastDetectionRecords();
+
+            if (selectedRecords.Count == 0)
+                return;
+
+            // Wrap around so the reviewer can keep moving forward without
+            // getting stuck on the last candidate.
+            _fastDetectionReviewIndex = (_fastDetectionReviewIndex + 1) % selectedRecords.Count;
+            ShowCurrentFastDetectionReviewCandidate();
+        }
+
+        private void ExitFastDetectionReview()
+        {
+            CancelFastDetectionPageBuild();
+            IsFastDetectionSelectionReviewMode = false;
+            IsFastDetectionMode = false;
+            FastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
+            ClearHighlightedChannel();
+            FastDetectionReviewStatus = "Exited fast detection review. Temporary selections are still kept until you reopen fast detection or close the file.";
+            CaptureStatus = "Seizure capture off. Click EEG signal to jump video.";
+            RenderAtSecond(SliderValue);
+            RaiseFastDetectionSelectionPropertiesChanged();
+            CommandManager.InvalidateRequerySuggested();
+        }
+
+        private void BackToFastDetectionList()
+        {
+            _playback.Pause();
+            IsPlaying = _playback.IsPlaying;
+
+            IsFastDetectionSelectionReviewMode = false;
+            IsFastDetectionMode = true;
+            FastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
+            ApplyFastDetectionPage();
+            FastDetectionReviewStatus = string.Empty;
+            RaiseFastDetectionSelectionPropertiesChanged();
+            CommandManager.InvalidateRequerySuggested();
+        }
+        private bool CanSaveFastDetectionCandidate()
+            => IsFastDetectionSelectionReviewMode && GetCurrentFastDetectionReviewRecord() != null && !_isSaving;
+
+        private async void SaveCurrentFastDetectionCandidate()
+        {
+            FastDetectionRecord? record = GetCurrentFastDetectionReviewRecord();
+
+            if (record == null)
+                return;
+
+            if (!TryGetFastDetectionSaveWindow(record.MiddleSecond, out int startSecond, out int endSecond))
+            {
+                FastDetectionReviewStatus = "Could not save detection because the time window was invalid.";
+                RaiseFastDetectionSelectionPropertiesChanged();
+                return;
+            }
+
+            SeizureDetailsRequest detailsRequest = CreateSeizureDetailsRequest(
+                record.ChannelIndex,
+                startSecond,
+                endSecond);
+            SeizureDetails? details = SeizureDetailsRequested?.Invoke(detailsRequest);
+
+            if (details == null)
+            {
+                FastDetectionReviewStatus = "Save cancelled. The detection is still temporarily selected.";
+                RaiseFastDetectionSelectionPropertiesChanged();
+                return;
+            }
+
+            _isSaving = true;
+            CommandManager.InvalidateRequerySuggested();
+
+            try
+            {
+                FastDetectionReviewStatus = "Saving selected detection as a confirmed seizure...";
+
+                SeizureCaptureService.SaveSeizureResult saveResult = await _seizureCaptureService.SaveSeizureAsync(
+                    record.ChannelIndex,
+                    startSecond,
+                    endSecond,
+                    details.SeizureType,
+                    details.Notes);
+
+                AddSavedSelection(record.ChannelIndex, startSecond, endSecond);
+
+                _temporaryFastDetectionSelectionIds.Remove(record.DetectionId);
+
+                FastDetectionStatus = $"Saved selected detection as seizure at {startSecond}s to {endSecond}s.";
+                FastDetectionReviewStatus = $"Saved confirmed seizure: Ch {record.ChannelIndex + 1}, {startSecond}s to {endSecond}s. Text file: {saveResult.TextSnippetPath}";
+
+                ContinueFastDetectionReviewAfterSelectionChanged();
+            }
+            catch (Exception ex)
+            {
+                FastDetectionReviewStatus = $"Could not save selected detection: {ex.Message}";
+                RaiseFastDetectionSelectionPropertiesChanged();
+            }
+            finally
+            {
+                _isSaving = false;
+                CommandManager.InvalidateRequerySuggested();
+            }
+        }
+
+        private void ContinueFastDetectionReviewAfterSelectionChanged()
+        {
+            IReadOnlyList<FastDetectionRecord> selectedRecords = GetSelectedFastDetectionRecords();
+
+            if (selectedRecords.Count == 0)
+            {
+                IsFastDetectionSelectionReviewMode = false;
+                _fastDetectionReviewIndex = 0;
+                FastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
+                FastDetectionReviewStatus = "No temporarily selected detections remain.";
+                CaptureStatus = "Fast review finished. Seizure capture off. Click EEG signal to jump video.";
+                RaiseFastDetectionSelectionPropertiesChanged();
+                CommandManager.InvalidateRequerySuggested();
+                return;
+            }
+
+            if (_fastDetectionReviewIndex >= selectedRecords.Count)
+                _fastDetectionReviewIndex = selectedRecords.Count - 1;
+
+            if (IsFastDetectionMode)
+            {
+                ApplyFastDetectionPage();
+                RaiseFastDetectionSelectionPropertiesChanged();
+                return;
+            }
+
+            ShowCurrentFastDetectionReviewCandidate();
+        }
+
+        private IReadOnlyList<FastDetectionRecord> GetSelectedFastDetectionRecords()
+        {
+            return _fastDetectionRecords
+                .Where(record => _temporaryFastDetectionSelectionIds.Contains(record.DetectionId))
+                .ToArray();
+        }
+
+        private FastDetectionRecord? GetCurrentFastDetectionReviewRecord()
+        {
+            IReadOnlyList<FastDetectionRecord> selectedRecords = GetSelectedFastDetectionRecords();
+
+            if (selectedRecords.Count == 0)
+                return null;
+
+            if (_fastDetectionReviewIndex < 0)
+                _fastDetectionReviewIndex = 0;
+
+            if (_fastDetectionReviewIndex >= selectedRecords.Count)
+                _fastDetectionReviewIndex = selectedRecords.Count - 1;
+
+            return selectedRecords[_fastDetectionReviewIndex];
+        }
+
+        private void ShowCurrentFastDetectionReviewCandidate()
+        {
+            FastDetectionRecord? record = GetCurrentFastDetectionReviewRecord();
+
+            if (record == null)
+            {
+                IsFastDetectionSelectionReviewMode = false;
+                FastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
+                FastDetectionReviewStatus = "No temporarily selected detections to review.";
+                RaiseFastDetectionSelectionPropertiesChanged();
+                return;
+            }
+
+            // Review candidates on the normal EEG plot, not on the fast detection plot.
+            IsFastDetectionMode = false;
+            FastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
+
+            IReadOnlyList<FastDetectionRecord> selectedRecords = GetSelectedFastDetectionRecords();
+            string label = EegLabel.Resolve(_acqReader.channelLabels, record.ChannelIndex);
+
+            int centeredWindowStart = GetCenteredWindowStart(record.MiddleSecond);
+            UpdateSliderValueWithoutSeeking(centeredWindowStart);
+            RenderAtSecond(centeredWindowStart, debounce: false);
+            HighlightedChannelIndex = record.ChannelIndex;
+
+            FastDetectionReviewStatus =
+                $"Temporary detection {_fastDetectionReviewIndex + 1} of {selectedRecords.Count}: " +
+                $"Ch {record.ChannelIndex + 1} ({label}) at {record.MiddleSecond}s.";
+
+            CaptureStatus =
+                $"Fast detection candidate opened: Ch {record.ChannelIndex + 1} ({label}) at {record.MiddleSecond}s.";
+
+            RequestVideoForFastDetectionRecord(record);
+            MarkReviewCompleteIfLastFastDetectionCandidate(selectedRecords);
+            RaiseFastDetectionSelectionPropertiesChanged();
+            CommandManager.InvalidateRequerySuggested();
+        }
+
+        /// <summary>
+        /// Reaching the final fast-detection page completes the file when the
+        /// reviewer has not selected any detections for individual review.
+        /// ApplyFastDetectionPage also runs after a selection is removed, so
+        /// clearing the final selection while on the last page is handled too.
+        /// </summary>
+        private void MarkReviewCompleteIfLastFastDetectionPage()
+        {
+            if (!IsFastDetectionMode || IsFastDetectionSelectionReviewMode)
+                return;
+
+            if (_temporaryFastDetectionSelectionIds.Count != 0)
+                return;
+
+            int pageCount = GetFastDetectionPageCount();
+
+            if (pageCount <= 0 || _fastDetectionPageIndex != pageCount - 1)
+                return;
+
+            MarkWholeFileReviewComplete(_acqReader.durationSeconds);
+        }
+
+        private void MarkReviewCompleteIfLastFastDetectionCandidate(
+            IReadOnlyList<FastDetectionRecord> selectedRecords)
+        {
+            if (selectedRecords == null || selectedRecords.Count == 0)
+                return;
+
+            if (_fastDetectionReviewIndex != selectedRecords.Count - 1)
+                return;
+
+            MarkWholeFileReviewComplete(_acqReader.durationSeconds);
+        }
+
+        /// <summary>
+        /// Publishes one whole-file completion event for normal EEG review and
+        /// both fast-detection completion paths. Reviewing must be enabled;
+        /// otherwise neither in-memory status nor the settings file is changed.
+        /// </summary>
+        private void MarkWholeFileReviewComplete(int completionSecond)
+        {
+            if (!IsReviewProgressEnabled || _reviewCompletionRaised)
+                return;
+
+            int durationSeconds = _acqReader.durationSeconds;
+
+            if (durationSeconds <= 0)
+                return;
+
+            _reviewCompletionRaised = true;
+            IsReviewCompleted = true;
+            ReviewCompletionReached?.Invoke(
+                Math.Max(0, Math.Min(completionSecond, durationSeconds)),
+                durationSeconds);
+        }
+
+        private int GetCenteredWindowStart(int second)
+        {
+            if (WindowSecondsSetting <= 0)
+                return ClampWindowStart(second);
+
+            int centeredStart = Math.Max(0, second - WindowSecondsSetting / 2);
+            return ClampWindowStart(centeredStart);
+        }
+
+        private void RequestVideoForFastDetectionRecord(FastDetectionRecord record)
+        {
+            _playback.SetRealTimeMode();
+
+            // Fire before Seek so the video VM has the selected channel before the shared clock raises Seeked.
+            VideoPointRequested?.Invoke(record.ChannelIndex, record.MiddleSecond);
+            _playback.Seek(record.MiddleSecond);
+
+            if (!_playback.IsPlaying)
+                _playback.Play();
+
+            IsPlaying = _playback.IsPlaying;
+            OnPropertyChanged(nameof(IsFastMode));
+            OnPropertyChanged(nameof(SpeedText));
+        }
+
+        private bool TryGetFastDetectionSaveWindow(int middleSecond, out int startSecond, out int endSecond)
+        {
+            startSecond = 0;
+            endSecond = 0;
+
+            int duration = _acqReader.durationSeconds;
+            if (duration <= 0)
+                return false;
+
+            int halfWindow = FastDetectionSnippetWindowSeconds / 2;
+            startSecond = Math.Max(0, middleSecond - halfWindow);
+            endSecond = Math.Min(duration, startSecond + FastDetectionSnippetWindowSeconds);
+
+            if (endSecond - startSecond < FastDetectionSnippetWindowSeconds)
+                startSecond = Math.Max(0, endSecond - FastDetectionSnippetWindowSeconds);
+
+            return endSecond > startSecond;
+        }
+
+        private string FindFastDetectionFile()
+        {
+            string acqPath = _acqReader.filePath;
+            string folder = Path.GetDirectoryName(acqPath) ?? string.Empty;
+
+            if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
+                throw new FileNotFoundException("The ACQ folder could not be found.", folder);
+
+            string acqFileName = Path.GetFileName(acqPath);
+
+            string? matchingPath = Directory
+                .EnumerateFiles(folder, acqFileName + "*.det")
+                .OrderByDescending(File.GetLastWriteTime)
+                .FirstOrDefault();
+
+            if (!string.IsNullOrWhiteSpace(matchingPath))
+                return matchingPath;
+
+            string acqStem = Path.GetFileNameWithoutExtension(acqPath);
+            matchingPath = Directory
+                .EnumerateFiles(folder, acqStem + "*.det")
+                .OrderByDescending(File.GetLastWriteTime)
+                .FirstOrDefault();
+
+            if (!string.IsNullOrWhiteSpace(matchingPath))
+                return matchingPath;
+
+            throw new FileNotFoundException(
+                $"No .det file was found beside the ACQ file. Expected a file beginning with '{acqFileName}', such as '{acqFileName}_Version3_16-Apr-29-2026.det'.");
+        }
+
+        private static IReadOnlyList<FastDetectionRecord> LoadFastDetectionRecords(string detectionPath)
+        {
+            List<FastDetectionRecord> records = new List<FastDetectionRecord>();
+
+            foreach (string rawLine in File.ReadLines(detectionPath))
+            {
+                if (TryParseFastDetectionLine(rawLine, out FastDetectionRecord? record) && record != null)
+                {
+                    records.Add(new FastDetectionRecord(
+                        records.Count,
+                        record.ChannelIndex,
+                        record.MiddleSecond));
+                }
+            }
+
+            return records;
+        }
+
+        private static bool TryParseFastDetectionLine(string rawLine, out FastDetectionRecord? record)
+        {
+            record = null;
+
+            if (string.IsNullOrWhiteSpace(rawLine))
+                return false;
+
+            string trimmed = rawLine.Trim();
+
+            if (trimmed.StartsWith("#", StringComparison.Ordinal))
+                return false;
+
+            string[] parts = trimmed.Split(
+                new[] { ',', '\t', ' ', ';' },
+                StringSplitOptions.RemoveEmptyEntries);
+
+            if (parts.Length < 2)
+                return false;
+
+            if (!int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int channelNumber))
+                return false;
+
+            if (!double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double middleSecondValue))
+                return false;
+
+            int channelIndex = channelNumber - 1;
+            if (channelIndex < 0)
+                return false;
+
+            int middleSecond = Math.Max(0, (int)Math.Round(middleSecondValue));
+            record = new FastDetectionRecord(-1, channelIndex, middleSecond);
+            return true;
         }
 
         /// <summary>Jumps back one full window. Clamped to 0 so it cannot go negative.</summary>
         private void SkipBackward() =>
-            SliderValue = Math.Max(0, SliderValue - WindowSecondsSetting);
+            SetSliderValue(
+                Math.Max(0, SliderValue - WindowSecondsSetting),
+                debounceRender: false);
 
         /// <summary>Jumps forward one full window.</summary>
         private void SkipForward() =>
-            SliderValue = Math.Min(SliderMaximum, SliderValue + WindowSecondsSetting);
+            SetSliderValue(
+                Math.Min(SliderMaximum, SliderValue + WindowSecondsSetting),
+                debounceRender: false);
+
+        /// <summary>
+        /// Moves the normal EEG window by half of the selected page length.
+        /// A wheel-up notch moves earlier and wheel-down moves later.
+        /// </summary>
+        public bool ScrollSignalWindow(int wheelDelta)
+        {
+            if (wheelDelta == 0 ||
+                !_acqReader.isOpen ||
+                IsFastDetectionMode ||
+                _pendingCaptureStart != null)
+            {
+                return false;
+            }
+
+            int stepSeconds = Math.Max(1, WindowSecondsSetting / 2);
+            int requestedStart = wheelDelta > 0
+                ? SliderValue - stepSeconds
+                : SliderValue + stepSeconds;
+
+            SetSliderValue(
+                Math.Max(0, Math.Min(SliderMaximum, requestedStart)),
+                debounceRender: false);
+            return true;
+        }
+
         /// <summary>
         /// Delegates to the shared PlaybackService, then syncs IsPlaying
         /// so the Play/Pause button label updates via the converter binding.
@@ -472,45 +1929,110 @@ namespace SzMVC.ViewModels
         {
             _playback.TogglePlayPause();
             IsPlaying = _playback.IsPlaying;
-
-            if (IsPlaying)
-            {
-                bool hadPendingCapture = _pendingCaptureStart != null;
-
-                _pendingCaptureStart = null;
-                ClearSelection();
-
-                if (hadPendingCapture)
-                    ClearHighlightedChannel();
-
-                CaptureStatus = "Playback is running. Pause before marking a seizure.";
-            }
             CommandManager.InvalidateRequerySuggested();
+        }
+
+        private void HandleRightArrowHotKey()
+        {
+            if (_pendingCaptureStart != null)
+                return;
+
+            if (IsFastDetectionMode)
+                return;
+
+            if (IsFastMode)
+            {
+                // In fast mode, a shorter pause between screens means faster playback.
+                int oldDelay = ScreenChangeDelaySeconds;
+                int newDelay = Math.Max(1, oldDelay - 1);
+                ScreenChangeDelaySeconds = newDelay;
+                CaptureStatus = newDelay == oldDelay
+                    ? $"Fast playback is already at maximum speed: one {WindowSecondsSetting}s screen every {newDelay}s."
+                    : $"Fast speed increased: one {WindowSecondsSetting}s screen every {newDelay}s.";
+                return;
+            }
+
+            SkipForward();
+        }
+
+        private void HandleLeftArrowHotKey()
+        {
+            if (_pendingCaptureStart != null)
+                return;
+
+            if (IsFastDetectionMode)
+                return;
+
+            if (IsFastMode)
+            {
+                // Match the 1-5 second range offered in the video-window settings.
+                int oldDelay = ScreenChangeDelaySeconds;
+                int newDelay = Math.Min(5, oldDelay + 1);
+                ScreenChangeDelaySeconds = newDelay;
+                CaptureStatus = newDelay == oldDelay
+                    ? $"Fast playback is already at minimum speed: one {WindowSecondsSetting}s screen every {newDelay}s."
+                    : $"Fast speed decreased: one {WindowSecondsSetting}s screen every {newDelay}s.";
+                return;
+            }
+
+            SkipBackward();
+        }
+
+        private void HandleUpArrowHotKey()
+        {
+            if (_pendingCaptureStart != null)
+                return;
+
+            if (IsFastDetectionMode)
+                return;
+
+            if (IsFastMode)
+            {
+                _playback.SetRealTimeMode();
+                IsPlaying = _playback.IsPlaying;
+                CaptureStatus = IsPlaying
+                    ? "Normal-time playback selected."
+                    : "Normal time selected. Playback remains paused.";
+
+                OnPropertyChanged(nameof(IsFastMode));
+                OnPropertyChanged(nameof(SpeedText));
+                CommandManager.InvalidateRequerySuggested();
+                return;
+            }
+
+            ToggleSpeed();
+        }
+
+        private void HandleDownArrowHotKey()
+        {
+            if (_pendingCaptureStart != null)
+                return;
+
+            if (IsFastDetectionMode)
+                return;
+
+            TogglePlayback();
         }
 
         private bool CanAcceptPlotClick(SeizureCapturePoint _)
         {
-            if (_isSaving)
-                return false;
-
-            // With seizure capture OFF, an EEG click means "seek/play video here".
-            // That must remain available while video is already playing.
-            if (!IsSeizureCaptureMode)
-                return true;
-
-            // With seizure capture ON, keep the existing safety behavior:
-            // do not mark seizure start/end while playback is running.
-            return !IsPlaying;
+            // Plot clicks are valid while playback is running.
+            // Seizure capture mode decides whether the click marks a seizure
+            // or jumps the video, but saving still blocks duplicate clicks.
+            return !_isSaving;
         }
 
         private void SyncPlaybackTick(int second)
         {
             PlaybackSecond = second;
+            CheckReviewCompletion();
 
             int windowStart = GetWindowStartForPlaybackSecond(second);
 
-            if (windowStart != StartSecond)
-                RenderAtSecond(windowStart);
+            // Compare with the requested window, not the displayed one, so a
+            // page turn that is still rendering is not requested again.
+            if (windowStart != _targetWindowStart)
+                RenderAtSecond(windowStart, debounce: false);
 
             UpdateSliderValueWithoutSeeking(windowStart);
         }
@@ -518,69 +2040,359 @@ namespace SzMVC.ViewModels
         private void SyncPlaybackSeek(int second)
         {
             PlaybackSecond = second;
+            CheckReviewCompletion();
+            FollowPlaybackWindow(second);
+        }
 
+        /// <summary>
+        /// A pause or speed change moved the published second. The window follows
+        /// so the reviewer sees where the clock actually stopped, but the change
+        /// is not treated as reviewer seek intent and the marker is not touched.
+        /// </summary>
+        private void SyncPlaybackPosition(int second)
+        {
+            PlaybackSecond = second;
+            CheckReviewCompletion();
+            FollowPlaybackWindow(second);
+        }
+
+        private void FollowPlaybackWindow(int second)
+        {
             if (_acqReader.durationSeconds <= 0 || WindowSecondsSetting <= 0)
                 return;
 
-            int visibleLength = Math.Max(1, WindowSecondsValue > 0 ? WindowSecondsValue : WindowSecondsSetting);
-            int visibleEnd = StartSecond + visibleLength;
+            // Use the most recently requested window. A caller that just asked
+            // for a window (slider drag, saved seizure, fast-detection review) and
+            // then seeks inside it must not have that render replaced because the
+            // asynchronous render has not updated StartSecond yet.
+            int requestedStart = _targetWindowStart;
+            int requestedEnd = requestedStart + GetTargetWindowLength();
 
-            // Seeking within the visible window should only move the green marker.
-            // Seeking outside the visible window should load the containing window.
-            if (second < StartSecond || second >= visibleEnd)
-            {
-                int seekWindowStart = GetSeekWindowStart(second);
-                RenderAtSecond(seekWindowStart);
-                UpdateSliderValueWithoutSeeking(seekWindowStart);
-            }
+            // Staying inside the requested window means only the green marker moves.
+            if (second >= requestedStart && second < requestedEnd)
+                return;
+
+            int windowStart = GetSeekWindowStart(second);
+            RenderAtSecond(windowStart, debounce: false);
+            UpdateSliderValueWithoutSeeking(windowStart);
+        }
+
+        private void CheckReviewCompletion()
+        {
+            if (!IsReviewProgressEnabled)
+                return;
+
+            if (_reviewCompletionRaised)
+                return;
+
+            int durationSeconds = _acqReader.durationSeconds;
+            if (durationSeconds <= 0)
+                return;
+
+            // CurrentSecond is deliberately capped at the final readable bin.
+            // Completion therefore uses the exact clock position, whose terminal
+            // boundary is DurationSeconds rather than DurationSeconds - 1.
+            if (_playback.GetCurrentPositionSeconds() < durationSeconds)
+                return;
+
+            MarkWholeFileReviewComplete(durationSeconds);
         }
 
         private void LoadSavedSelectionsFromDisk()
         {
             _savedSelections.Clear();
 
-            IReadOnlyList<SeizureCaptureService.ExistingSeizureRecord> existingSeizures =
-                _seizureCaptureService.LoadExistingSeizures();
-
-            int skippedCount = 0;
-
-            foreach (SeizureCaptureService.ExistingSeizureRecord record in existingSeizures)
+            try
             {
-                int channelIndex = FindChannelIndexByAnimalId(record.AnimalId);
+                IReadOnlyList<SeizureCaptureService.SavedSeizureRecord> existingSeizures =
+                    _seizureCaptureService.LoadSavedSeizureRecords();
 
-                if (channelIndex < 0)
+                int skippedCount = 0;
+
+                foreach (SeizureCaptureService.SavedSeizureRecord record in existingSeizures)
                 {
-                    skippedCount++;
-                    continue;
+                    int channelIndex = ResolveSavedChannelIndex(
+                        record.ChannelNumber,
+                        record.AnimalId);
+
+                    if (channelIndex < 0)
+                    {
+                        skippedCount++;
+                        continue;
+                    }
+
+                    _savedSelections.Add(
+                        new SavedSeizureSelection(
+                            channelIndex,
+                            record.StartSecond,
+                            record.EndSecond,
+                            record.SummaryLineIndex));
                 }
 
-                _savedSelections.Add(
-                    new SavedSeizureSelection(
-                        channelIndex,
-                        record.StartSecond,
-                        record.EndSecond));
+                SavedSelections = _savedSelections.ToArray();
+
+                if (_savedSelections.Count > 0 && skippedCount == 0)
+                {
+                    CaptureStatus =
+                        $"Loaded {_savedSelections.Count} previously marked seizure(s). " +
+                        "Seizure capture off. Click EEG signal to jump video.";
+                }
+                else if (_savedSelections.Count > 0)
+                {
+                    CaptureStatus =
+                        $"Loaded {_savedSelections.Count} previously marked seizure(s). " +
+                        $"Skipped {skippedCount} seizure(s) because their stored channel was not available.";
+                }
+                else
+                {
+                    CaptureStatus =
+                        "No previous seizure selections found. " +
+                        "Seizure capture off. Click EEG signal to jump video.";
+                }
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceError($"Could not load saved seizure selections: {ex}");
+                SavedSelections = Array.Empty<SavedSeizureSelection>();
+                string errorMessage = ex.Message.Replace('\r', ' ').Replace('\n', ' ');
+                CaptureStatus =
+                    $"Could not load saved seizure selections ({errorMessage}). " +
+                    "The recording remains available.";
+            }
+        }
+
+        private void RefreshSavedSeizureReviewRows()
+        {
+            if (!_acqReader.isOpen)
+            {
+                SavedSeizureReviewRows = Array.Empty<SavedSeizureReviewRow>();
+                SavedSeizureReviewStatus = "Saved Seizures: open a file to load saved seizures.";
+                return;
             }
 
+            try
+            {
+                IReadOnlyList<SeizureCaptureService.SavedSeizureRecord> records =
+                    _seizureCaptureService.LoadSavedSeizureRecords();
+
+                SavedSeizureReviewRows = records
+                    .Select((record, index) => new SavedSeizureReviewRow(record, index + 1))
+                    .ToArray();
+
+                SavedSeizureReviewStatus = records.Count == 0
+                    ? "Saved Seizures: none found."
+                    : $"Saved Seizures: {records.Count} total saved seizure(s).";
+            }
+            catch (Exception ex)
+            {
+                SavedSeizureReviewRows = Array.Empty<SavedSeizureReviewRow>();
+                SavedSeizureReviewStatus = $"Saved Seizures: could not load summary ({ex.Message})";
+            }
+        }
+
+        private void AddSavedSelection(
+            int channelIndex,
+            int startSecond,
+            int endSecond)
+        {
+            RefreshSavedSeizureReviewRows();
+
+            SeizureCaptureService.SavedSeizureRecord? savedRecord =
+                SavedSeizureReviewRows
+                    .Select(row => row.SourceRecord)
+                    .LastOrDefault(record =>
+                        record.StartSecond == startSecond &&
+                        record.EndSecond == endSecond &&
+                        ResolveSavedChannelIndex(
+                            record.ChannelNumber,
+                            record.AnimalId) == channelIndex);
+
+            _savedSelections.Add(new SavedSeizureSelection(
+                channelIndex,
+                startSecond,
+                endSecond,
+                savedRecord?.SummaryLineIndex ?? -1));
             SavedSelections = _savedSelections.ToArray();
+        }
 
-            if (_savedSelections.Count > 0 && skippedCount == 0)
+        public SavedSeizureReviewRow? FindSavedSeizure(
+            SavedSeizureSelection? selection)
+        {
+            if (selection == null)
+                return null;
+
+            if (selection.SummaryLineIndex >= 0)
             {
-                CaptureStatus =
-                    $"Loaded {_savedSelections.Count} previously marked seizure(s). " +
-                    "Seizure capture off. Click EEG signal to jump video.";
+                SavedSeizureReviewRow? exactRow = SavedSeizureReviewRows
+                    .FirstOrDefault(row =>
+                        row.SourceRecord.SummaryLineIndex == selection.SummaryLineIndex);
+
+                if (exactRow != null)
+                    return exactRow;
             }
-            else if (_savedSelections.Count > 0)
+
+            return SavedSeizureReviewRows.LastOrDefault(row =>
+                row.SourceRecord.StartSecond == selection.StartSecond &&
+                row.SourceRecord.EndSecond == selection.EndSecond &&
+                ResolveSavedChannelIndex(
+                    row.SourceRecord.ChannelNumber,
+                    row.SourceRecord.AnimalId) == selection.ChannelIndex);
+        }
+
+        /// <summary>
+        /// Opens one saved seizure on the normal EEG screen and positions the
+        /// video at the seizure start without automatically starting playback.
+        /// This action is available whether or not the current session is marked
+        /// as Reviewing. The Reviewing choice controls progress only.
+        /// </summary>
+        public bool OpenSavedSeizure(SavedSeizureReviewRow? row)
+        {
+            if (row == null || !_acqReader.isOpen)
+                return false;
+
+            SeizureCaptureService.SavedSeizureRecord record = row.SourceRecord;
+            int channelIndex = ResolveSavedChannelIndex(
+                record.ChannelNumber,
+                record.AnimalId);
+
+            if (channelIndex < 0)
             {
                 CaptureStatus =
-                    $"Loaded {_savedSelections.Count} previously marked seizure(s). " +
-                    $"Skipped {skippedCount} seizure(s) because their animal ID did not match a current channel label.";
+                    $"Could not open saved seizure {record.SeizureNumber}: " +
+                    $"stored channel {record.ChannelNumber} is not available.";
+                return false;
+            }
+
+            _playback.Pause();
+            IsPlaying = _playback.IsPlaying;
+            _playback.SetRealTimeMode();
+
+            IsFastDetectionMode = false;
+            IsFastDetectionSelectionReviewMode = false;
+            FastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
+            IsSeizureCaptureMode = false;
+            IsSpectrogramChannelSelectionMode = false;
+            _pendingCaptureStart = null;
+            ClearSelection();
+
+            int middleSecond = record.StartSecond +
+                               Math.Max(0, record.EndSecond - record.StartSecond) / 2;
+
+            // Center the seizure, but never start the window after the seizure
+            // start: playback seeks to the start below, so it must be inside the
+            // requested window or the seek would move the page again. This only
+            // changes the view for seizures longer than the window.
+            int windowStart = Math.Min(
+                GetCenteredWindowStart(middleSecond),
+                ClampWindowStart(record.StartSecond));
+
+            RenderAtSecond(windowStart);
+            UpdateSliderValueWithoutSeeking(windowStart);
+
+            // Select the correct video channel before Seek raises the shared
+            // PlaybackService.Seeked event.
+            VideoPointRequested?.Invoke(channelIndex, record.StartSecond);
+            _playback.Seek(record.StartSecond);
+            PlaybackSecond = record.StartSecond;
+            HighlightedChannelIndex = channelIndex;
+
+            CaptureStatus =
+                $"Opened saved seizure {record.SeizureNumber}: " +
+                $"Ch {channelIndex + 1} ({record.AnimalId}), " +
+                $"{record.StartSecond}s to {record.EndSecond}s.";
+
+            OnPropertyChanged(nameof(IsFastMode));
+            OnPropertyChanged(nameof(SpeedText));
+            RaiseFastDetectionSelectionPropertiesChanged();
+            CommandManager.InvalidateRequerySuggested();
+            return true;
+        }
+
+        /// <summary>
+        /// Permanently deletes selected seizure rows, their individual text files,
+        /// DAT snippets, and video snippets. It then reloads the saved-selection
+        /// overlay so deleted red boxes disappear immediately.
+        /// </summary>
+        public SeizureCaptureService.DeleteSeizuresResult DeleteSavedSeizures(
+            IReadOnlyCollection<SavedSeizureReviewRow> rows)
+        {
+            if (_isSaving)
+            {
+                return new SeizureCaptureService.DeleteSeizuresResult(
+                    rows?.Count ?? 0,
+                    0,
+                    new[] { "Wait for the current seizure save to finish before deleting seizures." });
+            }
+
+            if (rows == null || rows.Count == 0)
+            {
+                return new SeizureCaptureService.DeleteSeizuresResult(
+                    0,
+                    0,
+                    Array.Empty<string>());
+            }
+
+            _playback.Pause();
+            IsPlaying = _playback.IsPlaying;
+
+            SeizureCaptureService.SavedSeizureRecord[] records = rows
+                .Where(row => row != null)
+                .Select(row => row.SourceRecord)
+                .GroupBy(record => record.SummaryLineIndex)
+                .Select(group => group.First())
+                .ToArray();
+
+            SeizureCaptureService.DeleteSeizuresResult result;
+
+            try
+            {
+                result = _seizureCaptureService.DeleteSeizures(records);
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceError($"Could not delete saved seizures: {ex}");
+                string errorMessage = ex.Message.Replace('\r', ' ').Replace('\n', ' ');
+                result = new SeizureCaptureService.DeleteSeizuresResult(
+                    records.Length,
+                    0,
+                    new[] { $"Could not delete saved seizures: {errorMessage}" });
+            }
+
+            if (result.DeletedCount > 0)
+            {
+                _pendingCaptureStart = null;
+                ClearSelection();
+                ClearHighlightedChannel();
+                LoadSavedSelectionsFromDisk();
+                RefreshSavedSeizureReviewRows();
+            }
+
+            if (result.Errors.Count == 0)
+            {
+                CaptureStatus = result.DeletedCount == 1
+                    ? "Deleted 1 saved seizure and its associated files."
+                    : $"Deleted {result.DeletedCount} saved seizures and their associated files.";
             }
             else
             {
+                string errorText = string.Join(" ", result.Errors.Take(3));
                 CaptureStatus =
-                    "No previous seizure selections found. " +
-                    "Seizure capture off. Click EEG signal to jump video.";
+                    $"Deleted {result.DeletedCount} of {result.RequestedCount} selected seizure(s). " +
+                    errorText;
             }
+
+            CommandManager.InvalidateRequerySuggested();
+            return result;
+        }
+
+        private static string GetBaseAcqName(string acqPath)
+        {
+            string name = Path.GetFileNameWithoutExtension(acqPath);
+
+            if (name.EndsWith("-000", StringComparison.OrdinalIgnoreCase))
+                name = name.Substring(0, name.Length - 4);
+
+            return name;
         }
 
         private int FindChannelIndexByAnimalId(string animalId)
@@ -601,14 +2413,26 @@ namespace SzMVC.ViewModels
             return -1;
         }
 
+        private int ResolveSavedChannelIndex(int channelNumber, string animalId)
+        {
+            int storedChannelIndex = channelNumber - 1;
+            if (storedChannelIndex >= 0 && storedChannelIndex < _acqReader.channelLabels.Count)
+                return storedChannelIndex;
+
+            // Older debug summaries did not store a channel number. Label
+            // matching remains only as a compatibility fallback for those rows.
+            return FindChannelIndexByAnimalId(animalId);
+        }
+
         private int GetWindowStartForPlaybackSecond(int playbackSecond)
         {
             if (WindowSecondsSetting <= 0)
                 return 0;
 
-            int currentWindowStart = StartSecond;
-            int visibleLength = Math.Max(1, WindowSecondsValue > 0 ? WindowSecondsValue : WindowSecondsSetting);
-            int currentWindowEnd = currentWindowStart + visibleLength;
+            // Page forward from the most recently requested window rather than the
+            // displayed one, which may still be waiting for its render to finish.
+            int currentWindowStart = _targetWindowStart;
+            int currentWindowEnd = currentWindowStart + GetTargetWindowLength();
 
             if (playbackSecond >= currentWindowEnd)
             {
@@ -634,6 +2458,26 @@ namespace SzMVC.ViewModels
         private int ClampWindowStart(int startSecond)
             => Math.Max(0, Math.Min(startSecond, SliderMaximum));
 
+        /// <summary>
+        /// Length of the most recently requested window. Falls back to the window
+        /// setting before the first render has been requested.
+        /// </summary>
+        private int GetTargetWindowLength()
+            => Math.Max(
+                1,
+                _targetWindowSeconds > 0 ? _targetWindowSeconds : WindowSecondsSetting);
+
+        /// <summary>
+        /// Makes the requested window match the window actually on screen. Used when
+        /// pending renders are cancelled or a requested render fails, so seek logic
+        /// does not keep assuming a window that will never appear.
+        /// </summary>
+        private void ResetTargetWindowToDisplayed()
+        {
+            _targetWindowStart = StartSecond;
+            _targetWindowSeconds = WindowSecondsValue;
+        }
+
         private void UpdateSliderValueWithoutSeeking(int startSecond)
         {
             int clamped = ClampWindowStart(startSecond);
@@ -645,27 +2489,97 @@ namespace SzMVC.ViewModels
             OnPropertyChanged(nameof(SliderValue));
         }
 
-        /// <summary>
-        /// Seizure capture state machine — called on every canvas click.
-        ///
-        /// First click: stores the point and prompts for a second click.
-        /// Second click on a different channel: cancels and resets.
-        /// Second click on the same channel: saves the seizure asynchronously.
-        ///
-        /// </summary>
-        private async void CapturePoint(SeizureCapturePoint point)
-        {
-            if (!IsSeizureCaptureMode)
-            {
-                JumpToVideoPoint(point.ChannelIndex, point.Second);
-                return;
-            }
+        private bool CanStartCaptureDrag(SeizureCapturePoint point)
+            => point != null && IsSeizureCaptureMode && !_isSaving;
 
-            if (IsPlaying)
+        private bool CanUpdateCaptureDrag(SeizureCapturePoint point)
+            => point != null && IsSeizureCaptureMode && !_isSaving && _pendingCaptureStart != null;
+
+        private bool CanCompleteCaptureDrag(SeizureCapturePoint point)
+            => point != null && IsSeizureCaptureMode && !_isSaving && _pendingCaptureStart != null;
+
+        private void StartCaptureDrag(SeizureCapturePoint point)
+        {
+            if (!CanStartCaptureDrag(point))
+                return;
+
+            // Freeze the playback clock before storing the first endpoint. This
+            // prevents real-time and fast playback from advancing the EEG page
+            // while the reviewer is holding the mouse button.
+            _playback.Pause();
+            IsPlaying = _playback.IsPlaying;
+
+            _pendingCaptureStart = point;
+            SelectionStartSecond = point.Second;
+            SelectionEndSecond = point.Second;
+            SelectionChannelIndex = point.ChannelIndex;
+            HighlightedChannelIndex = point.ChannelIndex;
+
+            string label = EegLabel.Resolve(ChannelLabels, point.ChannelIndex);
+            CaptureStatus =
+                $"Selecting seizure on channel {point.ChannelIndex + 1} ({label}). " +
+                "Keep holding the mouse button and drag to the seizure end.";
+            CommandManager.InvalidateRequerySuggested();
+        }
+
+        private void UpdateCaptureDrag(SeizureCapturePoint point)
+        {
+            if (!CanUpdateCaptureDrag(point))
+                return;
+
+            // The channel is locked to the row where the drag began. Only the time changes.
+            SelectionEndSecond = point.Second;
+        }
+
+        private void CompleteCaptureDrag(SeizureCapturePoint point)
+        {
+            if (!CanCompleteCaptureDrag(point) || _pendingCaptureStart == null)
+                return;
+
+            SeizureCapturePoint start = _pendingCaptureStart;
+
+            if (point.WindowStartSecond != start.WindowStartSecond)
             {
                 _pendingCaptureStart = null;
                 ClearSelection();
-                CaptureStatus = "Pause playback before marking a seizure.";
+                ClearHighlightedChannel();
+                CaptureStatus =
+                    "The EEG page changed during the drag, so the selection was cancelled.";
+                CommandManager.InvalidateRequerySuggested();
+                return;
+            }
+
+            // Each displayed second is an inclusive bin. The save helper
+            // normalizes either drag direction, then converts the last selected
+            // bin to the exclusive end boundary used by DAT/MP4 export and the
+            // summary file. A same-bin drag is therefore a valid one-second
+            // seizure rather than an empty selection.
+            CompleteCaptureSelection(
+                start,
+                new SeizureCapturePoint(
+                    start.ChannelIndex,
+                    point.Second,
+                    point.WindowStartSecond));
+        }
+
+        /// <summary>
+        /// Seizure capture save workflow. Drag start/update are handled by the
+        /// dedicated drag commands; this method performs the final save when the
+        /// mouse button is released. It also remains the normal click-to-video
+        /// command while seizure capture mode is off.
+        ///
+        /// </summary>
+        private void CapturePoint(SeizureCapturePoint point)
+        {
+            if (!IsSeizureCaptureMode)
+            {
+                if (IsSpectrogramChannelSelectionMode)
+                {
+                    SelectSpectrogramChannel(point.ChannelIndex);
+                    return;
+                }
+
+                JumpToVideoPoint(point.ChannelIndex, point.Second);
                 return;
             }
 
@@ -681,8 +2595,8 @@ namespace SzMVC.ViewModels
 
                 string label = EegLabel.Resolve(ChannelLabels, point.ChannelIndex);
                 CaptureStatus =
-                    $"Start marked: channel {point.ChannelIndex} ({label}) at {point.Second}s. " +
-                    "Click again on the same channel to mark the end.";
+                    $"Start marked: channel {point.ChannelIndex + 1} ({label}) at {point.Second}s. " +
+                    "Drag to the seizure end and release the mouse button.";
                 return;
             }
 
@@ -698,16 +2612,69 @@ namespace SzMVC.ViewModels
                 return;
             }
 
-            // ── Second click on same channel — show full box, collect details, then save ────────
-            SelectionEndSecond = point.Second;
+            // CompleteCaptureDrag performs this check for the current UI, and
+            // keeping it here also protects compatibility callers that invoke
+            // CapturePointCommand directly while capture mode is active.
+            if (point.WindowStartSecond != _pendingCaptureStart.WindowStartSecond)
+            {
+                _pendingCaptureStart = null;
+                ClearSelection();
+                ClearHighlightedChannel();
+                CaptureStatus =
+                    "The EEG page changed during the drag, so the selection was cancelled.";
+                CommandManager.InvalidateRequerySuggested();
+                return;
+            }
 
-            // Capture start and null the field before opening the details window.
-            // Any later click starts a fresh first-click cycle instead of firing
-            // a duplicate save.
+            // ── Second click on same channel — complete the inclusive bin range ──
             SeizureCapturePoint start = _pendingCaptureStart;
+            CompleteCaptureSelection(start, point);
+        }
+
+        /// <summary>
+        /// Converts the two inclusive display bins to the half-open range used
+        /// by storage and export: [first selected bin, last selected bin + 1).
+        /// Keeping the active overlay in inclusive-bin form makes its right edge
+        /// agree with the release cursor while the save range remains precise.
+        /// </summary>
+        private async void CompleteCaptureSelection(
+            SeizureCapturePoint start,
+            SeizureCapturePoint end)
+        {
+            int firstSelectedBin = Math.Min(start.Second, end.Second);
+            int lastSelectedBin = Math.Max(start.Second, end.Second);
+            int recordingDurationSeconds = _acqReader.durationSeconds;
+
+            int endSecondExclusive = lastSelectedBin == int.MaxValue
+                ? int.MaxValue
+                : lastSelectedBin + 1;
+            endSecondExclusive = Math.Min(endSecondExclusive, recordingDurationSeconds);
+
+            // Capture the completed range and clear the pending endpoint before
+            // opening the details window. Any later click starts a fresh cycle.
             _pendingCaptureStart = null;
 
-            SeizureDetails? details = SeizureDetailsRequested?.Invoke();
+            if (recordingDurationSeconds <= 0 ||
+                endSecondExclusive <= firstSelectedBin)
+            {
+                ClearSelection();
+                ClearHighlightedChannel();
+                CaptureStatus =
+                    "The selected seizure range was outside the recording and was cancelled.";
+                CommandManager.InvalidateRequerySuggested();
+                return;
+            }
+
+            SelectionStartSecond = firstSelectedBin;
+            SelectionEndSecond = lastSelectedBin;
+            SelectionChannelIndex = start.ChannelIndex;
+            HighlightedChannelIndex = start.ChannelIndex;
+
+            SeizureDetailsRequest detailsRequest = CreateSeizureDetailsRequest(
+                start.ChannelIndex,
+                firstSelectedBin,
+                endSecondExclusive);
+            SeizureDetails? details = SeizureDetailsRequested?.Invoke(detailsRequest);
 
             if (details == null)
             {
@@ -715,29 +2682,31 @@ namespace SzMVC.ViewModels
                 ClearHighlightedChannel();
                 CaptureStatus =
                     "Seizure details were cancelled. " +
-                    "Seizure capture is still on. Click a channel to mark seizure start.";
+                    "Seizure capture is still on. Click and drag across a seizure to try again.";
                 return;
             }
 
             _isSaving = true;
             CommandManager.InvalidateRequerySuggested();
 
+            bool savedSuccessfully = false;
+
             try
             {
                 CaptureStatus = "Saving seizure…";
 
-                string savedPath = await _seizureCaptureService.SaveSeizureAsync(
-                    start.ChannelIndex,
-                    start.Second,
-                    point.Second,
+                SeizureCaptureService.SaveSeizureResult saveResult = await _seizureCaptureService.SaveSeizureAsync(
+                    detailsRequest.ChannelIndex,
+                    detailsRequest.StartSecond,
+                    detailsRequest.EndSecond,
                     details.SeizureType,
                     details.Notes);
 
                 // Record the confirmed selection so EEGPlot can redraw it.
-                int trueStart = Math.Min(start.Second, point.Second);
-                int trueEnd = Math.Max(start.Second, point.Second);
-                _savedSelections.Add(new SavedSeizureSelection(start.ChannelIndex, trueStart, trueEnd));
-                SavedSelections = _savedSelections.ToArray();
+                AddSavedSelection(
+                    detailsRequest.ChannelIndex,
+                    detailsRequest.StartSecond,
+                    detailsRequest.EndSecond);
 
                 // A completed seizure selection should be a one-shot action.
                 // Seizures are rare, so automatically leave capture mode after a successful save.
@@ -745,9 +2714,25 @@ namespace SzMVC.ViewModels
                 _pendingCaptureStart = null;
                 ClearHighlightedChannel();
 
+                savedSuccessfully = true;
+
+                string datStatusLine = saveResult.DatSnippetSaved
+                    ? $"Saved DAT snippet: {saveResult.DatSnippetPath}\n"
+                    : "The seizure was recorded, but the DAT snippet could not be created.\n" +
+                      $"DAT error: {saveResult.DatErrorMessage}\n";
+
+                string videoStatusLine = saveResult.VideoSnippetSaved
+                    ? $"Saved video snippet: {saveResult.VideoSnippetPath}\n"
+                    : "The seizure was recorded, but the video snippet could not be created.\n" +
+                      $"Video error: {saveResult.VideoErrorMessage}\n";
+
                 CaptureStatus =
-                    $"Saved: {savedPath}\n" +
+                    $"Saved seizure file: {saveResult.TextSnippetPath}\n" +
+                    datStatusLine +
+                    videoStatusLine +
                     "Seizure capture off. Click EEG signal to jump video.";
+
+                MarkCurrentFastDetectionCandidateConfirmedIfNeeded();
             }
             catch (Exception ex)
             {
@@ -757,8 +2742,37 @@ namespace SzMVC.ViewModels
             {
                 _isSaving = false;
                 CommandManager.InvalidateRequerySuggested();
-                ClearSelection();
+
+                if (savedSuccessfully)
+                    ClearSelection();
             }
+        }
+
+        private void MarkCurrentFastDetectionCandidateConfirmedIfNeeded()
+        {
+            if (!IsFastDetectionSelectionReviewMode)
+                return;
+
+            FastDetectionRecord? record = GetCurrentFastDetectionReviewRecord();
+
+            if (record == null)
+                return;
+
+            _temporaryFastDetectionSelectionIds.Remove(record.DetectionId);
+            FastDetectionReviewStatus = $"Confirmed and saved fast review candidate at {record.MiddleSecond}s.";
+            ContinueFastDetectionReviewAfterSelectionChanged();
+        }
+
+        private SeizureDetailsRequest CreateSeizureDetailsRequest(
+            int channelIndex,
+            int firstSecond,
+            int secondSecond)
+        {
+            return new SeizureDetailsRequest(
+                channelIndex,
+                EegLabel.Resolve(ChannelLabels, channelIndex),
+                firstSecond,
+                secondSecond);
         }
 
         /// <summary>Nulls all three selection overlay properties → EEGPlot hides the overlay.</summary>
@@ -774,137 +2788,501 @@ namespace SzMVC.ViewModels
             HighlightedChannelIndex = null;
         }
 
+        public void SetAllowChannelOverlap(bool allowOverlap)
+        {
+            AllowChannelOverlap = allowOverlap;
+        }
+
+        // Compatibility-only no-op for older window coordinators. Remove the
+        // subscription when the corresponding legacy UI source is updated.
+        public void SetSignalNormalization(bool useNormalization)
+        {
+        }
+
         public void SetChannelZoomFactors(double[]? zoomFactors)
         {
-            if (zoomFactors == null || zoomFactors.Length == 0)
+            int channelCount = _acqReader.isOpen
+                ? Math.Max(0, _acqReader.channelCount)
+                : Math.Max(0, zoomFactors?.Length ?? 0);
+
+            if (channelCount == 0)
             {
-                ChannelZoomFactors = CreateDefaultChannelZoomFactors();
+                ChannelZoomFactors = Array.Empty<double>();
                 return;
             }
 
-            double[] sanitized = new double[zoomFactors.Length];
+            double[] sanitized = CreateDefaultChannelZoomFactors(channelCount);
 
-            for (int i = 0; i < zoomFactors.Length; i++)
-                sanitized[i] = ClampZoomFactor(zoomFactors[i]);
+            if (zoomFactors != null)
+            {
+                int copyCount = Math.Min(channelCount, zoomFactors.Length);
 
-            ChannelZoomFactors = sanitized;
+                for (int i = 0; i < copyCount; i++)
+                    sanitized[i] = SanitizeZoomFactor(zoomFactors[i]);
+            }
+
+            // EEGPlot already receives ChannelZoomFactors through the existing
+            // XAML binding. Carrying the RMS-limited reference as a final non-channel
+            // element keeps the calculation and renderer synchronized without
+            // requiring a new binding in older MainWindow.xaml versions.
+            double[] plotPayload = new double[channelCount + 1];
+            Array.Copy(sanitized, plotPayload, channelCount);
+            plotPayload[channelCount] = Math.Max(
+                1.0,
+                _autoZoomDisplayReferenceAmplitude);
+            ChannelZoomFactors = plotPayload;
         }
 
-        private static double[] CreateDefaultChannelZoomFactors()
+        /// <summary>
+        /// Returns the startup-prepared per-hour zoom schedule. Each row is one
+        /// complete recording hour and each column is one physical ACQ channel.
+        /// The caller receives a copy so UI slider changes cannot mutate the
+        /// cached analysis.
+        /// </summary>
+        public double[][] GetHourlyAutoZoomFactors()
         {
-            double[] factors = new double[12];
+            double[][] copy = new double[_hourlyAutoZoomFactors.Length][];
+
+            for (int hourIndex = 0; hourIndex < copy.Length; hourIndex++)
+            {
+                double[] source = _hourlyAutoZoomFactors[hourIndex];
+                copy[hourIndex] = new double[source.Length];
+                Array.Copy(source, copy[hourIndex], source.Length);
+            }
+
+            return copy;
+        }
+
+        public void SetChannelVisibility(bool[]? visibility)
+        {
+            int channelCount = _acqReader.isOpen
+                ? Math.Max(0, _acqReader.channelCount)
+                : Math.Max(0, visibility?.Length ?? 0);
+
+            if (channelCount == 0)
+            {
+                ChannelVisibility = Array.Empty<bool>();
+                return;
+            }
+
+            bool[] sanitized = CreateDefaultChannelVisibility(channelCount);
+
+            if (visibility != null)
+            {
+                int copyCount = Math.Min(channelCount, visibility.Length);
+
+                for (int i = 0; i < copyCount; i++)
+                    sanitized[i] = visibility[i];
+            }
+
+            ChannelVisibility = sanitized;
+
+            if (HighlightedChannelIndex is int highlightedIndex &&
+                highlightedIndex >= 0 &&
+                highlightedIndex < sanitized.Length &&
+                !sanitized[highlightedIndex])
+            {
+                ClearHighlightedChannel();
+            }
+        }
+
+        private bool[] CreateDefaultChannelVisibility(int channelCount)
+        {
+            bool[] visibility = new bool[Math.Max(0, channelCount)];
+
+            for (int i = 0; i < visibility.Length; i++)
+            {
+                string label = _acqReader.isOpen && i < _acqReader.channelLabels.Count
+                    ? _acqReader.channelLabels[i]
+                    : string.Empty;
+
+                // Only a label that is exactly "E" (case-insensitive, ignoring
+                // surrounding whitespace) is treated as an empty channel. Labels
+                // such as E51 or E56 are normal animal channels and stay visible.
+                visibility[i] = !string.Equals(
+                    label?.Trim(),
+                    "E",
+                    StringComparison.OrdinalIgnoreCase);
+            }
+
+            return visibility;
+        }
+
+        private static double[] CreateDefaultChannelZoomFactors(int channelCount)
+        {
+            double[] factors = new double[Math.Max(0, channelCount)];
 
             for (int i = 0; i < factors.Length; i++)
-                factors[i] = 1.0;
+                factors[i] = DefaultChannelZoomFactor;
 
             return factors;
         }
 
-        private static double ClampZoomFactor(double value)
+        private double[][] BuildHourlyAutoZoomFactors()
+        {
+            double[][] hourlyRms = _acqReader.calculateHourlyRms();
+            double[][] hourlyPeaks = _acqReader.calculateHourlyAbsolutePeaks();
+            double[][] zoomSchedule = new double[hourlyRms.Length][];
+            double recordingReferenceAmplitude = 0.0;
+
+            // Preserve the real peak for ordinary data, but cap its influence at
+            // six centered RMS values. A lone saturation artifact can therefore
+            // be visibly clipped without flattening the rest of the recording.
+            // The hourly factors remain the only changing scale in EEGPlot.
+            for (int hourIndex = 0; hourIndex < hourlyRms.Length; hourIndex++)
+            {
+                double[] rmsByChannel = hourlyRms[hourIndex] ?? Array.Empty<double>();
+                double[] peaksByChannel = hourIndex < hourlyPeaks.Length
+                    ? hourlyPeaks[hourIndex] ?? Array.Empty<double>()
+                    : Array.Empty<double>();
+
+                for (int channelIndex = 0; channelIndex < rmsByChannel.Length; channelIndex++)
+                {
+                    if (IsEmptyChannel(channelIndex))
+                        continue;
+
+                    double rms = rmsByChannel[channelIndex];
+                    double peak = channelIndex < peaksByChannel.Length
+                        ? peaksByChannel[channelIndex]
+                        : 0.0;
+                    double displayAmplitude = CalculateRobustDisplayAmplitude(rms, peak);
+
+                    if (!double.IsNaN(displayAmplitude) &&
+                        !double.IsInfinity(displayAmplitude) &&
+                        displayAmplitude > recordingReferenceAmplitude)
+                    {
+                        recordingReferenceAmplitude = displayAmplitude;
+                    }
+                }
+            }
+
+            _autoZoomDisplayReferenceAmplitude = Math.Max(
+                1.0,
+                recordingReferenceAmplitude);
+
+            for (int hourIndex = 0; hourIndex < hourlyRms.Length; hourIndex++)
+            {
+                double[] rmsByChannel = hourlyRms[hourIndex] ?? Array.Empty<double>();
+                double[] peaksByChannel = hourIndex < hourlyPeaks.Length
+                    ? hourlyPeaks[hourIndex] ?? Array.Empty<double>()
+                    : Array.Empty<double>();
+                double[] factors = CreateDefaultChannelZoomFactors(_acqReader.channelCount);
+
+                for (int channelIndex = 0; channelIndex < factors.Length; channelIndex++)
+                {
+                    if (IsEmptyChannel(channelIndex))
+                        continue;
+
+                    double rms = channelIndex < rmsByChannel.Length
+                        ? rmsByChannel[channelIndex]
+                        : 0.0;
+                    double peak = channelIndex < peaksByChannel.Length
+                        ? peaksByChannel[channelIndex]
+                        : 0.0;
+                    double hourlyDisplayAmplitude = CalculateRobustDisplayAmplitude(rms, peak);
+
+                    double requestedFactor = hourlyDisplayAmplitude > 0.0 &&
+                                             !double.IsNaN(hourlyDisplayAmplitude) &&
+                                             !double.IsInfinity(hourlyDisplayAmplitude)
+                        ? AutoZoomReferenceFactor *
+                          AutoZoomTargetFillFraction *
+                          _autoZoomDisplayReferenceAmplitude / hourlyDisplayAmplitude
+                        : DefaultChannelZoomFactor;
+
+                    // The RMS-limited display amplitude, rather than the single
+                    // largest sample, reaches 95% of the available half-row.
+                    // EEGPlot uses the actual visible-row height, so hiding channels
+                    // automatically gives the remaining traces more room.
+                    factors[channelIndex] = SanitizeAutoZoomFactor(requestedFactor);
+                }
+
+                zoomSchedule[hourIndex] = factors;
+            }
+
+            return zoomSchedule;
+        }
+
+        private static double CalculateRobustDisplayAmplitude(double rms, double peak)
+        {
+            if (double.IsNaN(rms) || double.IsInfinity(rms) || rms <= 0.0)
+                return 0.0;
+
+            double rmsArtifactLimit = rms * AutoZoomRmsArtifactLimitMultiplier;
+
+            if (double.IsNaN(rmsArtifactLimit) ||
+                double.IsInfinity(rmsArtifactLimit) ||
+                rmsArtifactLimit <= 0.0)
+            {
+                return 0.0;
+            }
+
+            if (double.IsNaN(peak) || double.IsInfinity(peak) || peak <= 0.0)
+                return rmsArtifactLimit;
+
+            return Math.Min(peak, rmsArtifactLimit);
+        }
+
+        private bool IsEmptyChannel(int channelIndex)
+        {
+            string label = channelIndex >= 0 && channelIndex < _channelLabelsSnapshot.Length
+                ? _channelLabelsSnapshot[channelIndex]
+                : string.Empty;
+
+            return string.Equals(
+                label?.Trim(),
+                "E",
+                StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static double SanitizeAutoZoomFactor(double value)
         {
             if (double.IsNaN(value) || double.IsInfinity(value))
-                return 1.0;
+                return DefaultChannelZoomFactor;
 
-            return Math.Max(0.25, Math.Min(4.0, value));
+            return Math.Max(ChannelZoomSetting.MinimumZoomFactor, value);
+        }
+
+        private static double SanitizeZoomFactor(double value)
+        {
+            if (double.IsNaN(value) || double.IsInfinity(value))
+                return DefaultChannelZoomFactor;
+
+            return Math.Max(
+                ChannelZoomSetting.MinimumZoomFactor,
+                value);
+        }
+
+        /// <summary>
+        /// Builds and applies the first EEG screen before the real windows are
+        /// revealed. Startup already runs behind an independently animated
+        /// loading window, so completing this work synchronously gives the
+        /// caller an exact readiness boundary without changing normal seeks.
+        /// </summary>
+        private void RenderInitialWindowSynchronously()
+        {
+            if (!_acqReader.isOpen || _acqReader.durationSeconds <= 0)
+                return;
+
+            int startSecond = ClampWindowStart(0);
+            int available = Math.Max(1, _acqReader.durationSeconds - startSecond);
+            int secondsToRead = Math.Min(WindowSecondsSetting, available);
+            bool suppressSixtyHz = IsSixtyHzSuppressorEnabled;
+
+            try
+            {
+                RenderedEegWindow renderedWindow = CreateRenderedWindow(
+                    startSecond,
+                    secondsToRead,
+                    suppressSixtyHz,
+                    CancellationToken.None);
+
+                StoreCachedWindow(renderedWindow);
+                ApplyRenderedWindow(renderedWindow);
+            }
+            catch (Exception ex)
+            {
+                CaptureStatus = $"Could not read EEG window: {ex.Message}";
+            }
         }
 
 
         /// <summary>
-        /// Queues a render of one EEG window. The ACQ disk read runs on a
-        /// background thread so button clicks, slider changes, and playback
-        /// state changes do not freeze the WPF UI thread.
+        /// Prepares one EEG window away from the dispatcher. With an in-memory
+        /// ACQ, the work is limited to contiguous array copies and optional
+        /// filtering; oversized-file disk fallback is also kept off the UI.
         /// </summary>
-        private async void RenderAtSecond(int startSecond)
+        private async void RenderAtSecond(int startSecond, bool debounce = true)
         {
-            if (_acqReader.durationSeconds <= 0) return;
+            if (_acqReader.durationSeconds <= 0)
+                return;
 
             startSecond = ClampWindowStart(startSecond);
 
             int available = Math.Max(1, _acqReader.durationSeconds - startSecond);
             int secondsToRead = Math.Min(WindowSecondsSetting, available);
+            bool suppressSixtyHz = IsSixtyHzSuppressorEnabled;
 
-            if (_pendingRenderStartSecond == startSecond)
+            // Record the request before any await. A Seek raised immediately
+            // after this call must see the window that is coming, not the one
+            // still on screen.
+            _targetWindowStart = startSecond;
+            _targetWindowSeconds = secondsToRead;
+
+            // Back/forward navigation and prefetched playback boundaries should
+            // swap an already prepared window immediately, without a fixed delay.
+            if (TryGetCachedWindow(
+                    startSecond,
+                    secondsToRead,
+                    suppressSixtyHz,
+                    out RenderedEegWindow? cachedWindow) &&
+                cachedWindow != null)
+            {
+                Interlocked.Increment(ref _renderRequestVersion);
+                _renderDebounceCts?.Cancel();
+                _pendingRenderStartSecond = null;
+                _pendingRenderRequestVersion = 0;
+                CancelPendingPrefetches();
+                ApplyRenderedWindow(cachedWindow);
                 return;
+            }
 
+            int currentRequestVersion = Volatile.Read(ref _renderRequestVersion);
+
+            if (_pendingRenderStartSecond == startSecond &&
+                _pendingRenderRequestVersion == currentRequestVersion)
+            {
+                return;
+            }
+
+            // Do not let a no-longer-relevant speculative filter occupy the
+            // CPU while the user is asking for a different window.
+            if (!_prefetchTasks.ContainsKey(startSecond))
+                CancelPendingPrefetches();
+
+            int requestVersion = Interlocked.Increment(ref _renderRequestVersion);
             _pendingRenderStartSecond = startSecond;
-
-            int requestVersion = ++_renderRequestVersion;
-
-            _renderDebounceCts?.Cancel();
-
+            _pendingRenderRequestVersion = requestVersion;
+            CancellationTokenSource? previousCts = _renderDebounceCts;
             CancellationTokenSource cts = new CancellationTokenSource();
             _renderDebounceCts = cts;
+            previousCts?.Cancel();
 
             try
             {
-                // Coalesce rapid interactions, especially slider drags and repeated
-                // skip clicks, into the final requested window.
-                await Task.Delay(35, cts.Token);
-
-                if (!TryGetCachedWindow(startSecond, secondsToRead, out RenderedEegWindow? renderedWindow))
+                // Keep a short coalescing delay for slider drags. RAM-backed
+                // recordings use a much smaller delay than disk fallback.
+                if (debounce)
                 {
-                    renderedWindow = await Task.Run(() =>
+                    int delayMilliseconds = _acqReader.isDataCachedInMemory
+                        ? MemoryRenderDebounceMilliseconds
+                        : DiskRenderDebounceMilliseconds;
+
+                    await Task.Delay(delayMilliseconds, cts.Token);
+                }
+
+                if (cts.IsCancellationRequested || requestVersion != _renderRequestVersion)
+                    return;
+
+                RenderedEegWindow? renderedWindow = null;
+
+                // Reuse a matching in-flight prefetch instead of allocating and
+                // copying the same window a second time.
+                if (_prefetchTasks.TryGetValue(
+                        startSecond,
+                        out Task<RenderedEegWindow?>? prefetchTask))
+                {
+                    try
                     {
-                        cts.Token.ThrowIfCancellationRequested();
+                        renderedWindow = await prefetchTask;
+                    }
+                    catch
+                    {
+                        renderedWindow = null;
+                    }
 
-                        // AcqReader owns one FileStream/BinaryReader pair. Protect it
-                        // because background renders and seizure saves can both read.
-                        lock (_acqReadLock)
-                        {
-                            cts.Token.ThrowIfCancellationRequested();
-
-                            int[][] data = _acqReader.readChannels(startSecond, secondsToRead);
-                            string[] labels = _acqReader.channelLabels.ToArray();
-                            int sampleRate = _acqReader.sampleRate;
-
-                            return new RenderedEegWindow(
-                                startSecond,
-                                secondsToRead,
-                                sampleRate,
-                                labels,
-                                data);
-                        }
-                    }, cts.Token);
-
-                    StoreCachedWindow(renderedWindow);
+                    if (renderedWindow?.WindowSeconds != secondsToRead ||
+                        renderedWindow?.IsSixtyHzSuppressed != suppressSixtyHz)
+                    {
+                        renderedWindow = null;
+                    }
                 }
 
                 if (renderedWindow == null)
-                    return;
+                {
+                    renderedWindow = await Task.Run(() =>
+                    {
+                        if (cts.IsCancellationRequested || requestVersion != _renderRequestVersion)
+                            return null;
 
-                if (cts.Token.IsCancellationRequested || requestVersion != _renderRequestVersion)
-                    return;
+                        return CreateRenderedWindow(
+                            startSecond,
+                            secondsToRead,
+                            suppressSixtyHz,
+                            cts.Token);
+                    }, cts.Token);
+                }
 
+                if (renderedWindow == null ||
+                    cts.IsCancellationRequested ||
+                    requestVersion != _renderRequestVersion)
+                {
+                    return;
+                }
+
+                StoreCachedWindow(renderedWindow);
                 ApplyRenderedWindow(renderedWindow);
             }
             catch (OperationCanceledException)
             {
-                // A newer render request replaced this one. Ignore it.
+                // A newer seek or display-setting change superseded this work.
             }
             catch (Exception ex)
             {
-                if (requestVersion == _renderRequestVersion)
+                if (!cts.IsCancellationRequested && requestVersion == _renderRequestVersion)
+                {
+                    // The requested window will not appear. The displayed window is
+                    // still the one the reviewer sees, so follow-up seeks use it.
+                    ResetTargetWindowToDisplayed();
                     CaptureStatus = $"Could not read EEG window: {ex.Message}";
+                }
             }
             finally
             {
                 if (ReferenceEquals(_renderDebounceCts, cts))
                     _renderDebounceCts = null;
 
-                if (_pendingRenderStartSecond == startSecond)
+                if (_pendingRenderStartSecond == startSecond &&
+                    _pendingRenderRequestVersion == requestVersion)
+                {
                     _pendingRenderStartSecond = null;
+                    _pendingRenderRequestVersion = 0;
+                }
 
                 cts.Dispose();
             }
         }
 
+        private RenderedEegWindow CreateRenderedWindow(
+            int startSecond,
+            int secondsToRead,
+            bool suppressSixtyHz,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int[][] data = suppressSixtyHz
+                ? ReadFirFilteredChannels(
+                    startSecond,
+                    secondsToRead,
+                    SampleRate,
+                    cancellationToken)
+                : _acqReader.readChannels(startSecond, secondsToRead);
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            return new RenderedEegWindow(
+                startSecond,
+                secondsToRead,
+                suppressSixtyHz,
+                data);
+        }
+
+        private int[] ReadAcqChannel(
+            int channelIndex,
+            int startSecond,
+            int lengthSeconds)
+        {
+            return _acqReader.readChannel(channelIndex, startSecond, lengthSeconds);
+        }
+
         private bool TryGetCachedWindow(
             int startSecond,
             int secondsToRead,
+            bool suppressSixtyHz,
             out RenderedEegWindow? renderedWindow)
         {
             if (_renderCache.TryGetValue(startSecond, out renderedWindow) &&
-                renderedWindow.WindowSeconds == secondsToRead)
+                renderedWindow.WindowSeconds == secondsToRead &&
+                renderedWindow.IsSixtyHzSuppressed == suppressSixtyHz)
             {
                 return true;
             }
@@ -934,18 +3312,682 @@ namespace SzMVC.ViewModels
 
         private void ClearRenderCache()
         {
+            Interlocked.Increment(ref _renderCacheGeneration);
+            Interlocked.Increment(ref _renderRequestVersion);
             _renderCache.Clear();
+            CancelPendingPrefetches(forceNewGeneration: true);
             _pendingRenderStartSecond = null;
+            _pendingRenderRequestVersion = 0;
             _renderDebounceCts?.Cancel();
+
+            // Every pending render was just cancelled. Until the caller requests a
+            // new window, the requested window is the one on screen.
+            ResetTargetWindowToDisplayed();
+
+            CancellationTokenSource previousGenerationCts = _renderGenerationCts;
+            _renderGenerationCts = new CancellationTokenSource();
+            previousGenerationCts.Cancel();
+
+            // Do not dispose here. An in-flight prefetch may have captured the
+            // old token and may still be linking or observing it. The source is
+            // intentionally left for GC after all token snapshots become dead.
+        }
+
+        private void CancelPendingPrefetches(bool forceNewGeneration = false)
+        {
+            if (!forceNewGeneration && _prefetchTasks.Count == 0)
+                return;
+
+            Interlocked.Increment(ref _prefetchGeneration);
+            _prefetchTasks.Clear();
+
+            CancellationTokenSource previousPrefetchCts = _prefetchCts;
+            _prefetchCts = new CancellationTokenSource();
+            previousPrefetchCts.Cancel();
+
+            // As above, cancellation is immediate but disposal must not race
+            // CreateLinkedTokenSource in QueueNextWindowPrefetch.
         }
 
         private void ApplyRenderedWindow(RenderedEegWindow renderedWindow)
         {
+            _playback.SetWindowStart(renderedWindow.StartSecond);
+
             StartSecond = renderedWindow.StartSecond;
             WindowSecondsValue = renderedWindow.WindowSeconds;
-            SampleRate = renderedWindow.SampleRate;
-            ChannelLabels = renderedWindow.ChannelLabels;
             ChannelData = renderedWindow.ChannelData;
+
+            // Only the latest request reaches this point, so the displayed and
+            // requested windows are now the same. This also covers the startup
+            // render, which does not go through RenderAtSecond.
+            _targetWindowStart = renderedWindow.StartSecond;
+            _targetWindowSeconds = renderedWindow.WindowSeconds;
+
+            QueueNextWindowPrefetch(renderedWindow.StartSecond);
+        }
+
+        /// <summary>
+        /// Reads the next EEG screen while the current one is visible. Fast play
+        /// can therefore swap screens from memory as soon as the marker reaches
+        /// the right edge instead of waiting for a disk read at that moment.
+        /// </summary>
+        private void QueueNextWindowPrefetch(int currentStartSecond)
+        {
+            if (!_acqReader.isOpen || _acqReader.durationSeconds <= 0 || WindowSecondsSetting <= 0)
+                return;
+
+            int nextStartSecond = ClampWindowStart(currentStartSecond + WindowSecondsSetting);
+
+            if (nextStartSecond <= currentStartSecond)
+                return;
+
+            int available = Math.Max(1, _acqReader.durationSeconds - nextStartSecond);
+            int secondsToRead = Math.Min(WindowSecondsSetting, available);
+            bool suppressSixtyHz = IsSixtyHzSuppressorEnabled;
+
+            if (TryGetCachedWindow(
+                    nextStartSecond,
+                    secondsToRead,
+                    suppressSixtyHz,
+                    out _))
+                return;
+
+            if (_prefetchTasks.ContainsKey(nextStartSecond))
+                return;
+
+            int cacheGeneration = _renderCacheGeneration;
+            int prefetchGeneration = _prefetchGeneration;
+            CancellationToken generationToken = _renderGenerationCts.Token;
+            CancellationToken prefetchToken = _prefetchCts.Token;
+            CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+                generationToken,
+                prefetchToken);
+            CancellationToken prefetchWorkToken = linkedCts.Token;
+
+            Task<RenderedEegWindow?> prefetchTask = Task.Run(() =>
+            {
+                prefetchWorkToken.ThrowIfCancellationRequested();
+
+                if (cacheGeneration != Volatile.Read(ref _renderCacheGeneration) ||
+                    prefetchGeneration != Volatile.Read(ref _prefetchGeneration) ||
+                    !_acqReader.isOpen)
+                {
+                    return null;
+                }
+
+                return CreateRenderedWindow(
+                    nextStartSecond,
+                    secondsToRead,
+                    suppressSixtyHz,
+                    prefetchWorkToken);
+            }, prefetchWorkToken);
+
+            _prefetchTasks[nextStartSecond] = prefetchTask;
+            _ = CompleteWindowPrefetchAsync(
+                nextStartSecond,
+                cacheGeneration,
+                prefetchGeneration,
+                prefetchTask,
+                linkedCts);
+        }
+
+        private async Task CompleteWindowPrefetchAsync(
+            int startSecond,
+            int cacheGeneration,
+            int prefetchGeneration,
+            Task<RenderedEegWindow?> prefetchTask,
+            CancellationTokenSource linkedCts)
+        {
+            try
+            {
+                RenderedEegWindow? renderedWindow = await prefetchTask;
+
+                if (renderedWindow != null &&
+                    cacheGeneration == _renderCacheGeneration &&
+                    prefetchGeneration == _prefetchGeneration)
+                {
+                    StoreCachedWindow(renderedWindow);
+                }
+            }
+            catch
+            {
+                // Prefetch is an optimization only. A normal foreground render
+                // will report any actual read error if this window is requested.
+            }
+            finally
+            {
+                linkedCts.Dispose();
+
+                if (_prefetchTasks.TryGetValue(startSecond, out Task<RenderedEegWindow?>? currentTask) &&
+                    ReferenceEquals(currentTask, prefetchTask))
+                {
+                    _prefetchTasks.Remove(startSecond);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Reads enough neighboring data to keep the long 0.01 Hz FIR response
+        /// away from the visible window, filters all channels, then returns only
+        /// the requested samples. ACQ RAM mode keeps the larger read inexpensive.
+        /// </summary>
+        private int[][] ReadFirFilteredChannels(
+            int startSecond,
+            int lengthSeconds,
+            int sampleRate,
+            CancellationToken cancellationToken)
+        {
+            GetFirContextRange(
+                startSecond,
+                lengthSeconds,
+                out int contextStartSecond,
+                out int contextLengthSeconds);
+
+            cancellationToken.ThrowIfCancellationRequested();
+            int[][] contextData = _acqReader.readChannels(
+                contextStartSecond,
+                contextLengthSeconds);
+
+            int[][] filteredContext = ApplyEegFirFilterPipeline(
+                contextData,
+                sampleRate,
+                cancellationToken);
+
+            int cropOffsetSamples = checked(
+                (startSecond - contextStartSecond) * sampleRate);
+            int outputSampleCount = checked(lengthSeconds * sampleRate);
+
+            return CropChannels(
+                filteredContext,
+                cropOffsetSamples,
+                outputSampleCount,
+                cancellationToken);
+        }
+
+        private int[] ReadFirFilteredChannel(
+            int channelIndex,
+            int startSecond,
+            int lengthSeconds,
+            int sampleRate,
+            CancellationToken cancellationToken)
+        {
+            GetFirContextRange(
+                startSecond,
+                lengthSeconds,
+                out int contextStartSecond,
+                out int contextLengthSeconds);
+
+            cancellationToken.ThrowIfCancellationRequested();
+            int[] contextData = _acqReader.readChannel(
+                channelIndex,
+                contextStartSecond,
+                contextLengthSeconds);
+
+            int[] filteredContext = ApplyEegFirFilterPipeline(
+                contextData,
+                sampleRate,
+                cancellationToken);
+
+            int cropOffsetSamples = checked(
+                (startSecond - contextStartSecond) * sampleRate);
+            int outputSampleCount = checked(lengthSeconds * sampleRate);
+
+            return CropSamples(
+                filteredContext,
+                cropOffsetSamples,
+                outputSampleCount);
+        }
+
+        private void GetFirContextRange(
+            int startSecond,
+            int lengthSeconds,
+            out int contextStartSecond,
+            out int contextLengthSeconds)
+        {
+            int durationSeconds = _acqReader.durationSeconds;
+            contextStartSecond = Math.Max(
+                0,
+                startSecond - FirFilterContextSeconds);
+
+            long requestedEndSecond =
+                (long)startSecond + lengthSeconds + FirFilterContextSeconds;
+            int contextEndSecond = (int)Math.Min(
+                durationSeconds,
+                requestedEndSecond);
+
+            contextLengthSeconds = Math.Max(
+                1,
+                contextEndSecond - contextStartSecond);
+        }
+
+        private static int[][] CropChannels(
+            int[][] channels,
+            int sourceOffset,
+            int sampleCount,
+            CancellationToken cancellationToken)
+        {
+            int[][] cropped = new int[channels.Length][];
+
+            for (int channelIndex = 0; channelIndex < channels.Length; channelIndex++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                cropped[channelIndex] = CropSamples(
+                    channels[channelIndex],
+                    sourceOffset,
+                    sampleCount);
+            }
+
+            return cropped;
+        }
+
+        private static int[] CropSamples(
+            int[] samples,
+            int sourceOffset,
+            int sampleCount)
+        {
+            if (sampleCount <= 0)
+                return Array.Empty<int>();
+
+            int[] cropped = new int[sampleCount];
+
+            if (sourceOffset < 0 || sourceOffset >= samples.Length)
+                return cropped;
+
+            int copyCount = Math.Min(sampleCount, samples.Length - sourceOffset);
+
+            if (copyCount > 0)
+                Array.Copy(samples, sourceOffset, cropped, 0, copyCount);
+
+            return cropped;
+        }
+
+        private static int[][] ApplyEegFirFilterPipeline(
+            int[][] channelData,
+            int sampleRate,
+            CancellationToken cancellationToken = default)
+        {
+            if (channelData == null || channelData.Length == 0)
+                return Array.Empty<int[]>();
+
+            cancellationToken.ThrowIfCancellationRequested();
+            int[][] filtered = new int[channelData.Length][];
+            ParallelOptions options = new ParallelOptions
+            {
+                CancellationToken = cancellationToken,
+                MaxDegreeOfParallelism = Math.Max(
+                    1,
+                    Math.Min(channelData.Length, Environment.ProcessorCount))
+            };
+
+            Parallel.For(
+                0,
+                channelData.Length,
+                options,
+                channelIndex =>
+                {
+                    filtered[channelIndex] = ApplyEegFirFilterPipeline(
+                        channelData[channelIndex],
+                        sampleRate,
+                        cancellationToken);
+                });
+
+            return filtered;
+        }
+
+        /// <summary>
+        /// Applies a zero-phase, frequency-sampled FIR pipeline. A real and even
+        /// frequency response produces a finite, symmetric impulse response:
+        /// first a narrow 60 Hz notch, then a 0.01-100 Hz bandpass. The input is
+        /// reflection-padded before the FFT and the original center is returned,
+        /// avoiding the phase shift and recursive state of the removed IIR filter.
+        /// </summary>
+        private static int[] ApplyEegFirFilterPipeline(
+            int[] samples,
+            int sampleRate,
+            CancellationToken cancellationToken = default)
+        {
+            if (samples == null || samples.Length == 0)
+                return Array.Empty<int>();
+
+            if (sampleRate <= 0)
+                return samples.ToArray();
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            int transformLength = GetFirTransformLength(
+                samples.Length,
+                sampleRate);
+            int leftPadding = (transformLength - samples.Length) / 2;
+            double[] real = ArrayPool<double>.Shared.Rent(transformLength);
+            double[] imaginary = ArrayPool<double>.Shared.Rent(transformLength);
+
+            try
+            {
+                Array.Clear(imaginary, 0, transformLength);
+
+                for (int i = 0; i < transformLength; i++)
+                {
+                    if ((i & 0x3FFF) == 0)
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                    int sourceIndex = ReflectIndex(
+                        i - leftPadding,
+                        samples.Length);
+                    real[i] = samples[sourceIndex];
+                }
+
+                TransformRadix2(
+                    real,
+                    imaginary,
+                    transformLength,
+                    inverse: false,
+                    cancellationToken: cancellationToken);
+
+                double nyquistHz = sampleRate / 2.0;
+                double frequencyStepHz = sampleRate / (double)transformLength;
+                int highestUniqueBin = transformLength / 2;
+
+                for (int bin = 0; bin <= highestUniqueBin; bin++)
+                {
+                    if ((bin & 0x3FFF) == 0)
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                    double frequencyHz = bin * frequencyStepHz;
+
+                    // The two requested FIR stages are deliberately kept separate
+                    // here even though their frequency-domain gains are multiplied.
+                    double gain = GetSixtyHzNotchGain(frequencyHz, nyquistHz);
+                    gain *= GetBandpassGain(frequencyHz, nyquistHz);
+
+                    ApplyGain(real, imaginary, bin, gain);
+
+                    int mirrorBin = transformLength - bin;
+                    if (bin > 0 && mirrorBin != bin)
+                        ApplyGain(real, imaginary, mirrorBin, gain);
+                }
+
+                TransformRadix2(
+                    real,
+                    imaginary,
+                    transformLength,
+                    inverse: true,
+                    cancellationToken: cancellationToken);
+
+                int[] filtered = new int[samples.Length];
+                for (int i = 0; i < filtered.Length; i++)
+                {
+                    if ((i & 0x3FFF) == 0)
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                    filtered[i] = ClampToInt(real[leftPadding + i]);
+                }
+
+                return filtered;
+            }
+            finally
+            {
+                ArrayPool<double>.Shared.Return(real, clearArray: false);
+                ArrayPool<double>.Shared.Return(imaginary, clearArray: false);
+            }
+        }
+
+        private static int GetFirTransformLength(
+            int sampleCount,
+            int sampleRate)
+        {
+            long doubledInputLength = checked((long)sampleCount * 2L);
+            long minimumAnalysisLength = checked(
+                (long)sampleRate * FirMinimumAnalysisSeconds);
+            long requiredLength = Math.Max(
+                doubledInputLength,
+                minimumAnalysisLength);
+
+            int transformLength = 1;
+            while (transformLength < requiredLength)
+            {
+                if (transformLength > (1 << 29))
+                {
+                    throw new InvalidOperationException(
+                        "The EEG window is too large for the FIR filter workspace.");
+                }
+
+                transformLength <<= 1;
+            }
+
+            return transformLength;
+        }
+
+        private static int ReflectIndex(int index, int length)
+        {
+            if (length <= 1)
+                return 0;
+
+            int period = checked((length - 1) * 2);
+            int reflected = index % period;
+
+            if (reflected < 0)
+                reflected += period;
+
+            return reflected < length
+                ? reflected
+                : period - reflected;
+        }
+
+        private static double GetSixtyHzNotchGain(
+            double frequencyHz,
+            double nyquistHz)
+        {
+            if (FirNotchCenterHz > nyquistHz)
+                return 1.0;
+
+            double distanceFromCenterHz = Math.Abs(
+                frequencyHz - FirNotchCenterHz);
+
+            if (distanceFromCenterHz <= FirNotchStopbandHalfWidthHz)
+                return 0.0;
+
+            double transitionEndHz =
+                FirNotchStopbandHalfWidthHz + FirNotchTransitionWidthHz;
+
+            if (distanceFromCenterHz >= transitionEndHz)
+                return 1.0;
+
+            double transitionFraction =
+                (distanceFromCenterHz - FirNotchStopbandHalfWidthHz) /
+                FirNotchTransitionWidthHz;
+
+            return RaisedCosine(transitionFraction);
+        }
+
+        private static double GetBandpassGain(
+            double frequencyHz,
+            double nyquistHz)
+        {
+            // A 0-0.02 Hz raised-cosine transition places the requested
+            // 0.01 Hz lower cutoff at the midpoint of the FIR transition.
+            double lowerGain = RaisedCosine(
+                frequencyHz / (2.0 * FirBandpassLowCutoffHz));
+
+            if (FirBandpassHighCutoffHz >= nyquistHz)
+                return lowerGain;
+
+            double upperTransitionHalfWidthHz = Math.Min(
+                2.0,
+                nyquistHz - FirBandpassHighCutoffHz);
+
+            if (upperTransitionHalfWidthHz <= 0.0)
+                return lowerGain;
+
+            double upperTransitionStartHz =
+                FirBandpassHighCutoffHz - upperTransitionHalfWidthHz;
+            double upperTransitionEndHz =
+                FirBandpassHighCutoffHz + upperTransitionHalfWidthHz;
+
+            double upperTransitionFraction =
+                (frequencyHz - upperTransitionStartHz) /
+                (upperTransitionEndHz - upperTransitionStartHz);
+            double upperGain = 1.0 - RaisedCosine(
+                upperTransitionFraction);
+
+            return lowerGain * upperGain;
+        }
+
+        private static double RaisedCosine(double fraction)
+        {
+            if (fraction <= 0.0)
+                return 0.0;
+
+            if (fraction >= 1.0)
+                return 1.0;
+
+            return 0.5 - 0.5 * Math.Cos(Math.PI * fraction);
+        }
+
+        private static void ApplyGain(
+            double[] real,
+            double[] imaginary,
+            int bin,
+            double gain)
+        {
+            real[bin] *= gain;
+            imaginary[bin] *= gain;
+        }
+
+        private static void TransformRadix2(
+            double[] real,
+            double[] imaginary,
+            int length,
+            bool inverse,
+            CancellationToken cancellationToken)
+        {
+            if (length <= 0 ||
+                length > real.Length ||
+                length > imaginary.Length ||
+                (length & (length - 1)) != 0)
+            {
+                throw new ArgumentException(
+                    "FIR transform length must fit both arrays and be a power of two.");
+            }
+
+            for (int i = 1, reversed = 0; i < length; i++)
+            {
+                int bit = length >> 1;
+
+                while ((reversed & bit) != 0)
+                {
+                    reversed ^= bit;
+                    bit >>= 1;
+                }
+
+                reversed ^= bit;
+
+                if (i < reversed)
+                {
+                    (real[i], real[reversed]) = (real[reversed], real[i]);
+                    (imaginary[i], imaginary[reversed]) =
+                        (imaginary[reversed], imaginary[i]);
+                }
+
+                if ((i & 0x3FFF) == 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            for (int blockLength = 2; blockLength <= length; blockLength <<= 1)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                int halfBlockLength = blockLength / 2;
+                double angle = (inverse ? 2.0 : -2.0) *
+                    Math.PI /
+                    blockLength;
+                double stepReal = Math.Cos(angle);
+                double stepImaginary = Math.Sin(angle);
+
+                for (int blockStart = 0;
+                     blockStart < length;
+                     blockStart += blockLength)
+                {
+                    double twiddleReal = 1.0;
+                    double twiddleImaginary = 0.0;
+
+                    for (int offset = 0;
+                         offset < halfBlockLength;
+                         offset++)
+                    {
+                        // Repeated complex multiplication slowly moves the
+                        // twiddle away from the unit circle in very large FFT
+                        // stages. Re-seed it from the exact angle frequently
+                        // enough to bound that drift without paying for trig
+                        // functions on every butterfly.
+                        if (offset > 0 &&
+                            offset % FftTwiddleReseedInterval == 0)
+                        {
+                            double exactTwiddleAngle = angle * offset;
+                            twiddleReal = Math.Cos(exactTwiddleAngle);
+                            twiddleImaginary = Math.Sin(exactTwiddleAngle);
+                        }
+
+                        int evenIndex = blockStart + offset;
+                        int oddIndex = evenIndex + halfBlockLength;
+
+                        double oddReal =
+                            real[oddIndex] * twiddleReal -
+                            imaginary[oddIndex] * twiddleImaginary;
+                        double oddImaginary =
+                            real[oddIndex] * twiddleImaginary +
+                            imaginary[oddIndex] * twiddleReal;
+
+                        double evenReal = real[evenIndex];
+                        double evenImaginary = imaginary[evenIndex];
+
+                        real[evenIndex] = evenReal + oddReal;
+                        imaginary[evenIndex] = evenImaginary + oddImaginary;
+                        real[oddIndex] = evenReal - oddReal;
+                        imaginary[oddIndex] = evenImaginary - oddImaginary;
+
+                        double nextTwiddleReal =
+                            twiddleReal * stepReal -
+                            twiddleImaginary * stepImaginary;
+                        twiddleImaginary =
+                            twiddleReal * stepImaginary +
+                            twiddleImaginary * stepReal;
+                        twiddleReal = nextTwiddleReal;
+                    }
+
+                    if ((blockStart & 0x3FFFF) == 0)
+                        cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                if (blockLength == length)
+                    break;
+            }
+
+            if (!inverse)
+                return;
+
+            double scale = 1.0 / length;
+            for (int i = 0; i < length; i++)
+            {
+                if ((i & 0x3FFF) == 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                real[i] *= scale;
+                imaginary[i] *= scale;
+            }
+        }
+
+        private static int ClampToInt(double value)
+        {
+            if (double.IsNaN(value))
+                return 0;
+
+            if (value > int.MaxValue)
+                return int.MaxValue;
+
+            if (value < int.MinValue)
+                return int.MinValue;
+
+            return (int)Math.Round(value);
         }
 
         private void ToggleSpeed()
@@ -954,37 +3996,91 @@ namespace SzMVC.ViewModels
 
             if (_playback.IsFastMode)
             {
-                // Fast play is a screen-scanning mode, not a channel-specific
-                // video review mode. Clear any selected-channel highlight and
-                // cancel any in-progress seizure first-click selection.
-                _pendingCaptureStart = null;
-                ClearSelection();
-                ClearHighlightedChannel();
-
                 // If the user presses Fast Play while paused, immediately start
                 // the shared clock using the current fast-play settings.
                 if (!_playback.IsPlaying)
                     _playback.Play();
 
                 IsPlaying = _playback.IsPlaying;
-                CaptureStatus = "Fast play running. Pause before marking a seizure.";
+                CaptureStatus = IsSeizureCaptureMode
+                    ? "Fast play running. Click and drag across a seizure to select it."
+                    : "Fast play running. Click Seizure Capture when you need to mark a seizure.";
             }
 
             OnPropertyChanged(nameof(IsFastMode));
             OnPropertyChanged(nameof(SpeedText));
-            OnPropertyChanged(nameof(PlaybackMarkerDurationSeconds));
             CommandManager.InvalidateRequerySuggested();
         }
 
 
+        private bool CanToggleSpectrogram()
+        {
+            return !_isSaving && !IsFastDetectionMode;
+        }
+
+        private void ToggleSpectrogram()
+        {
+            if (IsSpectrogramChannelSelectionMode)
+            {
+                IsSpectrogramChannelSelectionMode = false;
+                CaptureStatus = "Spectrogram channel selection cancelled. All channels are showing EEG traces.";
+                CommandManager.InvalidateRequerySuggested();
+                return;
+            }
+
+            if (SpectrogramChannelIndex.HasValue)
+            {
+                SpectrogramChannelIndex = null;
+                CaptureStatus = "Spectrogram hidden. All channels are showing EEG traces.";
+                CommandManager.InvalidateRequerySuggested();
+                return;
+            }
+
+            // A channel click cannot simultaneously begin a seizure drag and pick
+            // a spectrogram row, so leave seizure-capture mode before prompting.
+            if (IsSeizureCaptureMode)
+                IsSeizureCaptureMode = false;
+
+            _pendingCaptureStart = null;
+            ClearSelection();
+            ClearHighlightedChannel();
+            IsSpectrogramChannelSelectionMode = true;
+            CaptureStatus =
+                "Spectrogram channel selection is on. Click one EEG channel row. " +
+                "The selected channel will show as a large spectrogram with its EEG signal below.";
+
+            CommandManager.InvalidateRequerySuggested();
+        }
+
+        private void SelectSpectrogramChannel(int channelIndex)
+        {
+            if (channelIndex < 0 || channelIndex >= ChannelData.Length)
+                return;
+
+            SpectrogramChannelIndex = channelIndex;
+            IsSpectrogramChannelSelectionMode = false;
+            ClearHighlightedChannel();
+
+            string label = EegLabel.Resolve(ChannelLabels, channelIndex);
+            CaptureStatus =
+                $"Showing a MATLAB-jet spectrogram for channel {channelIndex + 1} ({label}) " +
+                $"with its EEG signal below, using the current " +
+                $"{Math.Max(1, WindowSecondsValue)}-second window.";
+
+            CommandManager.InvalidateRequerySuggested();
+        }
+
         private bool CanToggleSeizureCaptureMode()
         {
-            return !IsPlaying && !_isSaving;
+            return !_isSaving;
         }
 
         private void ToggleSeizureCaptureMode()
         {
             IsSeizureCaptureMode = !IsSeizureCaptureMode;
+
+            if (IsSeizureCaptureMode)
+                IsSpectrogramChannelSelectionMode = false;
 
             if (!IsSeizureCaptureMode)
             {
@@ -995,7 +4091,7 @@ namespace SzMVC.ViewModels
             }
             else
             {
-                CaptureStatus = "Seizure capture on. Click a channel to mark seizure start.";
+                CaptureStatus = "Seizure capture on. Click and drag across one channel, then release to save.";
             }
         }
 
@@ -1025,10 +4121,8 @@ namespace SzMVC.ViewModels
 
             string label = EegLabel.Resolve(ChannelLabels, channelIndex);
             CaptureStatus = $"Video jumped to channel {channelIndex + 1} ({label}) at {second}s.";
-
             OnPropertyChanged(nameof(IsFastMode));
             OnPropertyChanged(nameof(SpeedText));
-            OnPropertyChanged(nameof(PlaybackMarkerDurationSeconds));
 
             CommandManager.InvalidateRequerySuggested();
         }

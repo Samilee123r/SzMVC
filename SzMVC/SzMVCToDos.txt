@@ -1,0 +1,20 @@
+IHK differences - ignore for now 
+
+complete not completed
+
+Secondary review needs:
+require new initials and double check to see if they are different initials than what has been saved in the settings file. This will then be saved locally on the computer and we are not going to do a different kind of file. Computer dies or whatever, that person is fucked and will just have to do it again. The file will be saved as the normal date but with _disc for discrepancy at the end. The new file will have different columns for the different intials
+
+
+
+
+
+
+
+When does a file get marked as complete normally and in detection? How exactly does the dumping to the disk work and what minimum requirements for a computer is needed? 
+
+
+
+
+command for seizure review with signal views:
+python "C:\Users\Sam\OneDrive - University of Utah\Desktop\KyleResults\ReviewStuff\review_missed_seizures.py" --root "E:\539\539001\T58-1\MOUSEEEG-UNIT4" --det-dir "C:\Users\Sam\OneDrive - University of Utah\Desktop\KyleResults" --dotnet-proj "D:\LaptopModel\SzDet\DataExtractor\DataExtractor\DataExtractor.csproj" --missed-csv "C:\Users\Sam\OneDrive - University of Utah\Desktop\KyleResults\ReviewStuff\missed_seizures_all_dates.csv" --require-same-ch-animal

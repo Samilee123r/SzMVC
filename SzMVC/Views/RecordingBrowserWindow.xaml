@@ -1,0 +1,250 @@
+<Window x:Class="SzMVC.Views.RecordingBrowserWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Browse For Recording Day"
+        Width="720"
+        Height="760"
+        MinWidth="600"
+        MinHeight="500"
+        WindowStartupLocation="CenterScreen"
+        WindowStyle="None"
+        ResizeMode="NoResize"
+        Background="#08111F"
+        Foreground="#F8FAFC"
+        Loaded="Window_Loaded"
+        Closed="Window_Closed">
+
+    <Window.Resources>
+        <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter" />
+        <SolidColorBrush x:Key="{x:Static SystemColors.ControlTextBrushKey}"
+                         Color="#CBD5E1" />
+        <SolidColorBrush x:Key="{x:Static SystemColors.HighlightBrushKey}"
+                         Color="#164E63" />
+        <SolidColorBrush x:Key="{x:Static SystemColors.HighlightTextBrushKey}"
+                         Color="#FFFFFF" />
+        <SolidColorBrush x:Key="{x:Static SystemColors.InactiveSelectionHighlightBrushKey}"
+                         Color="#17324A" />
+        <SolidColorBrush x:Key="{x:Static SystemColors.InactiveSelectionHighlightTextBrushKey}"
+                         Color="#F8FAFC" />
+
+        <Style x:Key="BrowserButtonStyle" TargetType="Button">
+            <Setter Property="MinWidth" Value="104" />
+            <Setter Property="MinHeight" Value="34" />
+            <Setter Property="Padding" Value="14,6" />
+            <Setter Property="Margin" Value="8,0,0,0" />
+            <Setter Property="Background" Value="#172337" />
+            <Setter Property="Foreground" Value="#E2E8F0" />
+            <Setter Property="BorderBrush" Value="#334155" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="#22324A" />
+                    <Setter Property="BorderBrush" Value="#0891B2" />
+                </Trigger>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Opacity" Value="0.45" />
+                    <Setter Property="Cursor" Value="Arrow" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="OpenButtonStyle"
+               TargetType="Button"
+               BasedOn="{StaticResource BrowserButtonStyle}">
+            <Setter Property="Background" Value="#0891B2" />
+            <Setter Property="Foreground" Value="#FFFFFF" />
+            <Setter Property="BorderBrush" Value="#22D3EE" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+        </Style>
+
+        <Style TargetType="TreeViewItem">
+            <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}" />
+            <Setter Property="IsSelected" Value="{Binding IsSelected, Mode=TwoWay}" />
+            <Setter Property="Foreground" Value="#E2E8F0" />
+            <Setter Property="Padding" Value="2" />
+            <Setter Property="Margin" Value="0,1" />
+            <EventSetter Event="Expanded" Handler="FolderTreeItem_Expanded" />
+        </Style>
+
+        <HierarchicalDataTemplate x:Key="BrowserNodeTemplate"
+                                  ItemsSource="{Binding Children}">
+            <StackPanel MinHeight="25"
+                        Orientation="Horizontal"
+                        VerticalAlignment="Center"
+                        ToolTip="{Binding ToolTipText}">
+                <Ellipse Width="11"
+                         Height="11"
+                         Margin="1,0,7,0"
+                         VerticalAlignment="Center"
+                         Fill="{Binding StatusBrush}"
+                         Stroke="#D5DEE9"
+                         StrokeThickness="0.5"
+                         Visibility="{Binding IsRecordingDay, Converter={StaticResource BooleanToVisibilityConverter}}" />
+
+                <TextBlock Width="20"
+                           Margin="0,0,4,0"
+                           VerticalAlignment="Center"
+                           FontFamily="Segoe UI Emoji"
+                           FontSize="15"
+                           Text="{Binding IconText}" />
+
+                <TextBlock VerticalAlignment="Center"
+                           FontSize="14"
+                           Foreground="#E2E8F0"
+                           Text="{Binding DisplayName}" />
+
+                <TextBlock Margin="14,0,0,0"
+                           VerticalAlignment="Center"
+                           FontSize="13"
+                           FontWeight="SemiBold"
+                           Foreground="{Binding StatusTextBrush}"
+                           Text="{Binding StatusText}"
+                           Visibility="{Binding IsRecordingDay, Converter={StaticResource BooleanToVisibilityConverter}}" />
+            </StackPanel>
+        </HierarchicalDataTemplate>
+    </Window.Resources>
+
+    <Grid Margin="18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Grid Grid.Row="0"
+              Margin="2,0,2,12"
+              MouseLeftButtonDown="Header_MouseLeftButtonDown">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel>
+                <TextBlock FontSize="22"
+                           FontWeight="SemiBold"
+                           Text="Select a recording day" />
+                <TextBlock Margin="0,4,0,0"
+                           Foreground="#94A3B8"
+                           Text="Expand drives and folders below. Recording dates are selectable endpoints and do not expand." />
+            </StackPanel>
+
+            <Button Grid.Column="1"
+                    MinWidth="82"
+                    Margin="12,0,0,0"
+                    VerticalAlignment="Center"
+                    Style="{StaticResource BrowserButtonStyle}"
+                    Content="Refresh"
+                    Click="RefreshButton_Click" />
+
+            <Button Grid.Column="2"
+                    MinWidth="40"
+                    Width="40"
+                    Margin="8,0,0,0"
+                    VerticalAlignment="Center"
+                    Style="{StaticResource BrowserButtonStyle}"
+                    Content="✕"
+                    IsCancel="True"
+                    Click="CancelButton_Click" />
+        </Grid>
+
+        <StackPanel Grid.Row="1"
+                    Margin="3,0,3,10"
+                    Orientation="Horizontal">
+            <Ellipse Width="10" Height="10" Fill="#22A447" />
+            <TextBlock Margin="6,0,18,0"
+                       VerticalAlignment="Center"
+                       Foreground="#CBD5E1"
+                       Text="Seizure file + 100% complete" />
+
+            <Ellipse Width="10" Height="10" Fill="#D9363E" />
+            <TextBlock Margin="6,0,18,0"
+                       VerticalAlignment="Center"
+                       Foreground="#CBD5E1"
+                       Text="Seizure file + incomplete" />
+
+            <Ellipse Width="10" Height="10" Fill="#8A98A8" />
+            <TextBlock Margin="6,0,0,0"
+                       VerticalAlignment="Center"
+                       Foreground="#CBD5E1"
+                       Text="No seizure file" />
+        </StackPanel>
+
+        <Border Grid.Row="2"
+                Background="#0D1A2B"
+                BorderBrush="#24364D"
+                BorderThickness="1">
+            <Grid>
+                <TreeView x:Name="FolderTreeView"
+                          Margin="5"
+                          Padding="4"
+                          Background="#0D1A2B"
+                          BorderThickness="0"
+                          Foreground="#E2E8F0"
+                          ItemsSource="{Binding RootNodes}"
+                          ItemTemplate="{StaticResource BrowserNodeTemplate}"
+                          SelectedItemChanged="FolderTreeView_SelectedItemChanged"
+                          MouseDoubleClick="FolderTreeView_MouseDoubleClick"
+                          PreviewKeyDown="FolderTreeView_PreviewKeyDown"
+                          ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                          ScrollViewer.VerticalScrollBarVisibility="Auto" />
+
+                <Border x:Name="LoadingOverlay"
+                        Background="#E608111F"
+                        Visibility="Collapsed">
+                    <StackPanel HorizontalAlignment="Center"
+                                VerticalAlignment="Center">
+                        <TextBlock HorizontalAlignment="Center"
+                                   FontSize="15"
+                                   FontWeight="SemiBold"
+                                   Foreground="#67E8F9"
+                                   Text="Loading folders..." />
+                        <ProgressBar Width="190"
+                                     Height="5"
+                                     Margin="0,10,0,0"
+                                     IsIndeterminate="True" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </Border>
+
+        <Border Grid.Row="3"
+                Margin="0,12,0,12"
+                Padding="10,8"
+                Background="#0D1A2B"
+                BorderBrush="#24364D"
+                BorderThickness="1">
+            <TextBlock x:Name="SelectionTextBlock"
+                       Foreground="#94A3B8"
+                       Text="Select a recording date to continue."
+                       TextWrapping="Wrap" />
+        </Border>
+
+        <Grid Grid.Row="4">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <TextBlock x:Name="BusyTextBlock"
+                       Margin="2,0,12,0"
+                       VerticalAlignment="Center"
+                       Foreground="#67E8F9"
+                       FontWeight="SemiBold" />
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal">
+                <Button Style="{StaticResource BrowserButtonStyle}"
+                        Content="Cancel"
+                        Click="CancelButton_Click" />
+                <Button x:Name="OpenRecordingButton"
+                        IsEnabled="False"
+                        Style="{StaticResource OpenButtonStyle}"
+                        Content="Open Recording"
+                        Click="OpenRecordingButton_Click" />
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

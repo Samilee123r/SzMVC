@@ -6,11 +6,6 @@
 /// File Contents
 /// Defines PlayPauseConverter, a WPF value converter.
 ///
-/// In MVVM, the ViewModel exposes data in its natural form (IsPlaying as bool).
-/// The View needs to display that data in a human-readable form (Play or
-/// Pause as a button label). Putting that string logic in the ViewModel
-/// would mix display concerns into the data layer. Putting it in the View
-/// code-behind would require the View to watch the ViewModel property manually.//////////////////////////////////
 /// </summary>
 using System;
 using System.Globalization;

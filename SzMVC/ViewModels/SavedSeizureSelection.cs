@@ -16,17 +16,31 @@ namespace SzMVC.ViewModels
         /// <summary>Zero-based channel row that was selected.</summary>
         public int ChannelIndex { get; }
 
-        /// <summary>Absolute recording second of the earlier boundary.</summary>
+        /// <summary>Inclusive absolute recording second where the seizure starts.</summary>
         public int StartSecond { get; }
 
-        /// <summary>Absolute recording second of the later boundary.</summary>
+        /// <summary>
+        /// Exclusive absolute recording second where the seizure ends. Duration
+        /// is therefore <c>EndSecond - StartSecond</c>.
+        /// </summary>
         public int EndSecond { get; }
 
-        public SavedSeizureSelection(int channelIndex, int startSecond, int endSecond)
+        /// <summary>
+        /// Zero-based line index of this seizure in the recording summary file.
+        /// This identifies the exact saved seizure if two boxes share a range.
+        /// </summary>
+        public int SummaryLineIndex { get; }
+
+        public SavedSeizureSelection(
+            int channelIndex,
+            int startSecond,
+            int endSecond,
+            int summaryLineIndex = -1)
         {
             ChannelIndex = channelIndex;
             StartSecond = startSecond;
             EndSecond = endSecond;
+            SummaryLineIndex = summaryLineIndex;
         }
     }
 }

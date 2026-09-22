@@ -24,6 +24,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using SzMVC.ViewModels;
 using System.Collections.Generic;
@@ -32,11 +33,26 @@ using UserControl = System.Windows.Controls.UserControl;
 using Panel = System.Windows.Controls.Panel;
 using Point = System.Windows.Point;
 using Rectangle = System.Windows.Shapes.Rectangle;
+using Path = System.Windows.Shapes.Path;
 using Color = System.Windows.Media.Color;
 using Brushes = System.Windows.Media.Brushes;
+using FontFamily = System.Windows.Media.FontFamily;
+using WpfImage = System.Windows.Controls.Image;
+using WpfContextMenu = System.Windows.Controls.ContextMenu;
+using WpfMenuItem = System.Windows.Controls.MenuItem;
 
 namespace SzMVC.Views
 {
+    public sealed class SavedSeizureDeleteRequestedEventArgs : EventArgs
+    {
+        public SavedSeizureSelection Selection { get; }
+
+        public SavedSeizureDeleteRequestedEventArgs(SavedSeizureSelection selection)
+        {
+            Selection = selection ?? throw new ArgumentNullException(nameof(selection));
+        }
+    }
+
     public partial class EEGPlot : UserControl
     {
         // ── Layout constants ──────────────────────────────────────────────────
@@ -47,18 +63,42 @@ namespace SzMVC.Views
         /// </summary>
         private const double LabelColumnWidth = 48;
 
-        /// <summary>
-        /// Fraction of each row's height used as the peak-to-peak amplitude range.
-        /// 0.45 means the waveform uses 90 % of the row height (0.45 above and
-        /// below centre), leaving a small margin between adjacent channel rows.
-        /// </summary>
-        private const double AmplitudeScale = 0.45;
+        // Auto Zoom defines 1.5x as the factor at which a sample equal to the
+        // recording RMS-limited reference reaches the usable row edge.
+        private const double AutoZoomReferenceFactor = 1.5;
+        private const double RawRmsArtifactLimitMultiplier = 6.0;
 
-        private static readonly System.Windows.Media.Brush SavedSelectionFill = CreateFrozenBrush(Color.FromArgb(50, 180, 0, 0));
-        private static readonly System.Windows.Media.Brush SavedSelectionStroke = CreateFrozenBrush(Color.FromArgb(200, 180, 0, 0));
-        private static readonly System.Windows.Media.Brush ActiveSelectionFill = CreateFrozenBrush(Color.FromArgb(60, 220, 50, 50));
-        private static readonly System.Windows.Media.Brush HighlightedChannelFill = CreateFrozenBrush(Color.FromArgb(24, 30, 144, 255));
-        private static readonly System.Windows.Media.Brush HighlightedChannelStroke = CreateFrozenBrush(Color.FromArgb(230, 30, 144, 255));
+        // Dedicated spectrogram-mode layout. The heat map owns most of the canvas,
+        // while one contained waveform row remains visible below it.
+        private const double SpectrogramPlotLeft = 82.0;
+        private const double SpectrogramRightMargin = 12.0;
+        private const double SpectrogramTopMargin = 24.0;
+        private const double SpectrogramBottomMargin = 38.0;
+        private const double SpectrogramPanelGap = 46.0;
+        private const double SpectrogramSignalHeightFraction = 0.16;
+        private const double SpectrogramSignalMinimumHeight = 64.0;
+        private const double SpectrogramSignalMaximumHeight = 110.0;
+        private const double SpectrogramDisplayMaximumHz = 100.0;
+
+        // Signal-screen palette. These brushes are frozen because Redraw creates
+        // many lightweight shapes while playback advances.
+        private static readonly System.Windows.Media.Brush PlotSurfaceBrush = CreateFrozenBrush(Color.FromRgb(0x0C, 0x12, 0x20));
+        private static readonly System.Windows.Media.Brush EvenRowFill = CreateFrozenBrush(Color.FromRgb(0x0B, 0x10, 0x17));
+        private static readonly System.Windows.Media.Brush OddRowFill = CreateFrozenBrush(Color.FromRgb(0x16, 0x20, 0x2E));
+        private static readonly System.Windows.Media.Brush RowSeparatorBrush = CreateFrozenBrush(Color.FromArgb(70, 0x38, 0xBD, 0xF8));
+        private static readonly System.Windows.Media.Brush TimeGuideBrush = CreateFrozenBrush(Color.FromArgb(72, 0x1E, 0x29, 0x3B));
+        private static readonly System.Windows.Media.Brush SignalStrokeBrush = CreateFrozenBrush(Color.FromRgb(0x38, 0xBD, 0xF8));
+        private static readonly System.Windows.Media.Brush BrightTextBrush = CreateFrozenBrush(Color.FromRgb(0xE2, 0xE8, 0xF0));
+        private static readonly System.Windows.Media.Brush MutedTextBrush = CreateFrozenBrush(Color.FromRgb(0x94, 0xA3, 0xB8));
+        private static readonly System.Windows.Media.Brush ChannelLabelBackgroundBrush = CreateFrozenBrush(Color.FromArgb(230, 0x0C, 0x12, 0x20));
+        private static readonly System.Windows.Media.Brush PanelBorderBrush = CreateFrozenBrush(Color.FromRgb(0x33, 0x41, 0x55));
+        private static readonly System.Windows.Media.Brush SelectionStrokeBrush = CreateFrozenBrush(Color.FromRgb(0xF4, 0x3F, 0x5E));
+        private static readonly System.Windows.Media.Brush SavedSelectionFill = CreateFrozenBrush(Color.FromArgb(38, 0xF4, 0x3F, 0x5E));
+        private static readonly System.Windows.Media.Brush SavedSelectionStroke = CreateFrozenBrush(Color.FromArgb(225, 0xF4, 0x3F, 0x5E));
+        private static readonly System.Windows.Media.Brush ActiveSelectionFill = CreateFrozenBrush(Color.FromArgb(48, 0xF4, 0x3F, 0x5E));
+        private static readonly System.Windows.Media.Brush HighlightedChannelFill = CreateFrozenBrush(Color.FromArgb(28, 0x38, 0xBD, 0xF8));
+        private static readonly System.Windows.Media.Brush HighlightedChannelStroke = CreateFrozenBrush(Color.FromArgb(210, 0x38, 0xBD, 0xF8));
+        private static readonly System.Windows.Media.Brush PlaybackMarkerBrush = CreateFrozenBrush(Color.FromRgb(0x34, 0xD3, 0x99));
 
         /// <summary>
         /// True while a redraw is queued on the dispatcher but has not yet run.
@@ -70,13 +110,34 @@ namespace SzMVC.Views
 
         private readonly List<UIElement> overlayElements = new();
 
-        private readonly DispatcherTimer playbackMarkerTimer = new DispatcherTimer();
+        public event EventHandler<SavedSeizureDeleteRequestedEventArgs>?
+            SavedSeizureDeleteRequested;
 
-        private DateTime markerStartTime;
+        private bool isCaptureDragActive;
+        private int captureDragChannelIndex = -1;
+        private SeizureCapturePoint? lastCaptureDragPoint;
 
-        private Line? playbackMarkerLine;
+        private int[]? cachedSpectrogramSamples;
+        private int cachedSpectrogramSampleRate;
+        private BitmapSource? cachedSpectrogramBitmap;
 
-        private int markerAnchorSecond;
+        // MainWindowViewModel supplies the recording-wide RMS-limited reference as
+        // the final non-channel element of ChannelZoomFactors. A current-window
+        // RMS fallback keeps older coordinators safe until all replacements are
+        // installed together.
+        private double rawReferenceAmplitude = 1.0;
+
+        private readonly struct SpectrogramLayout
+        {
+            public Rect SpectrogramBounds { get; }
+            public Rect SignalBounds { get; }
+
+            public SpectrogramLayout(Rect spectrogramBounds, Rect signalBounds)
+            {
+                SpectrogramBounds = spectrogramBounds;
+                SignalBounds = signalBounds;
+            }
+        }
 
 
         // ── Dependency properties ─────────────────────────────────────────────
@@ -111,6 +172,26 @@ namespace SzMVC.Views
                 nameof(ChannelZoomFactors), typeof(double[]), typeof(EEGPlot),
                 new PropertyMetadata(Array.Empty<double>(), OnPlotDataChanged));
 
+        public static readonly DependencyProperty ChannelVisibilityProperty =
+            DependencyProperty.Register(
+                nameof(ChannelVisibility), typeof(bool[]), typeof(EEGPlot),
+                new PropertyMetadata(Array.Empty<bool>(), OnPlotDataChanged));
+
+        public static readonly DependencyProperty AllowChannelOverlapProperty =
+            DependencyProperty.Register(
+                nameof(AllowChannelOverlap), typeof(bool), typeof(EEGPlot),
+                new PropertyMetadata(false, OnPlotDataChanged));
+
+        public static readonly DependencyProperty UseSignalNormalizationProperty =
+            DependencyProperty.Register(
+                nameof(UseSignalNormalization), typeof(bool), typeof(EEGPlot),
+                new PropertyMetadata(false, OnPlotDataChanged));
+
+        public static readonly DependencyProperty SpectrogramChannelIndexProperty =
+            DependencyProperty.Register(
+                nameof(SpectrogramChannelIndex), typeof(int?), typeof(EEGPlot),
+                new PropertyMetadata(null, OnPlotDataChanged));
+
         /// <summary>
         /// Command the View calls when the user clicks the canvas.
         /// The ViewModel binds its CapturePointCommand here.
@@ -119,6 +200,26 @@ namespace SzMVC.Views
         public static readonly DependencyProperty CapturePointCommandProperty =
             DependencyProperty.Register(
                 nameof(CapturePointCommand), typeof(ICommand), typeof(EEGPlot),
+                new PropertyMetadata(null));
+
+        public static readonly DependencyProperty IsSeizureCaptureModeProperty =
+            DependencyProperty.Register(
+                nameof(IsSeizureCaptureMode), typeof(bool), typeof(EEGPlot),
+                new PropertyMetadata(false));
+
+        public static readonly DependencyProperty CaptureDragStartCommandProperty =
+            DependencyProperty.Register(
+                nameof(CaptureDragStartCommand), typeof(ICommand), typeof(EEGPlot),
+                new PropertyMetadata(null));
+
+        public static readonly DependencyProperty CaptureDragUpdateCommandProperty =
+            DependencyProperty.Register(
+                nameof(CaptureDragUpdateCommand), typeof(ICommand), typeof(EEGPlot),
+                new PropertyMetadata(null));
+
+        public static readonly DependencyProperty CaptureDragCompleteCommandProperty =
+            DependencyProperty.Register(
+                nameof(CaptureDragCompleteCommand), typeof(ICommand), typeof(EEGPlot),
                 new PropertyMetadata(null));
 
         public static readonly DependencyProperty SelectionStartSecondProperty =
@@ -146,29 +247,6 @@ namespace SzMVC.Views
                 nameof(SavedSelections), typeof(SavedSeizureSelection[]), typeof(EEGPlot),
                 new PropertyMetadata(null, OnOverlayDataChanged));
 
-        public static readonly DependencyProperty PlaybackMarkerRunningProperty =
-            DependencyProperty.Register(
-                nameof(PlaybackMarkerRunning),
-                typeof(bool),
-                typeof(EEGPlot),
-                new PropertyMetadata(false, OnPlaybackMarkerChanged));
-
-        public static readonly DependencyProperty PlaybackMarkerDurationSecondsProperty =
-            DependencyProperty.Register(
-                nameof(PlaybackMarkerDurationSeconds),
-                typeof(int),
-                typeof(EEGPlot),
-                new PropertyMetadata(2, OnPlaybackMarkerTimingChanged));
-
-        public static readonly DependencyProperty PlaybackSecondProperty =
-            DependencyProperty.Register(
-                nameof(PlaybackSecond),
-                typeof(int),
-                typeof(EEGPlot),
-                new PropertyMetadata(0, OnPlaybackSecondChanged));
-
-
-
         /// <summary>Raw EEG sample data indexed as [channel][sample]. Triggers a full redraw.</summary>
         public int[][] ChannelData
         {
@@ -181,12 +259,6 @@ namespace SzMVC.Views
         {
             get => (string[])GetValue(ChannelLabelsProperty);
             set => SetValue(ChannelLabelsProperty, value);
-        }
-
-        public int PlaybackSecond
-        {
-            get => (int)GetValue(PlaybackSecondProperty);
-            set => SetValue(PlaybackSecondProperty, value);
         }
 
         /// <summary>Samples per second.</summary>
@@ -218,12 +290,57 @@ namespace SzMVC.Views
 
         /// <summary>
         /// Per-channel display zoom factors. Index 0 controls channel 1.
-        /// Missing channels use 1.0x.
+        /// Missing channels use the 1.5x application default. A final element after
+        /// all physical channels may carry the RMS-limited raw amplitude reference.
         /// </summary>
         public double[] ChannelZoomFactors
         {
             get => (double[])GetValue(ChannelZoomFactorsProperty);
             set => SetValue(ChannelZoomFactorsProperty, value);
+        }
+
+        /// <summary>
+        /// Per-physical-channel display visibility. Missing entries default to visible.
+        /// Hidden channels are omitted from layout but retain their original indexes.
+        /// </summary>
+        public bool[] ChannelVisibility
+        {
+            get => (bool[])GetValue(ChannelVisibilityProperty);
+            set => SetValue(ChannelVisibilityProperty, value);
+        }
+
+        /// <summary>
+        /// False preserves the current display: every trace is clipped to its own row
+        /// and the normal row separators are visible. True removes the row separators
+        /// and allows zoomed waveforms to cross into neighboring channel rows. The
+        /// overall EEG canvas is still the limit.
+        /// </summary>
+        public bool AllowChannelOverlap
+        {
+            get => (bool)GetValue(AllowChannelOverlapProperty);
+            set => SetValue(AllowChannelOverlapProperty, value);
+        }
+
+        /// <summary>
+        /// False displays the raw Int32 samples with one fixed shared amplitude
+        /// reference. True uses independent min/max normalization for each channel
+        /// in the current EEG window. The default is raw display.
+        /// </summary>
+        public bool UseSignalNormalization
+        {
+            get => (bool)GetValue(UseSignalNormalizationProperty);
+            set => SetValue(UseSignalNormalizationProperty, value);
+        }
+
+        /// <summary>
+        /// Zero-based channel shown in the dedicated spectrogram view. When set,
+        /// the heat map fills the upper canvas and the same channel's EEG trace is
+        /// shown below it. null leaves every row in the normal waveform view.
+        /// </summary>
+        public int? SpectrogramChannelIndex
+        {
+            get => (int?)GetValue(SpectrogramChannelIndexProperty);
+            set => SetValue(SpectrogramChannelIndexProperty, value);
         }
 
         /// <summary>
@@ -234,6 +351,30 @@ namespace SzMVC.Views
         {
             get => (ICommand?)GetValue(CapturePointCommandProperty);
             set => SetValue(CapturePointCommandProperty, value);
+        }
+
+        public bool IsSeizureCaptureMode
+        {
+            get => (bool)GetValue(IsSeizureCaptureModeProperty);
+            set => SetValue(IsSeizureCaptureModeProperty, value);
+        }
+
+        public ICommand? CaptureDragStartCommand
+        {
+            get => (ICommand?)GetValue(CaptureDragStartCommandProperty);
+            set => SetValue(CaptureDragStartCommandProperty, value);
+        }
+
+        public ICommand? CaptureDragUpdateCommand
+        {
+            get => (ICommand?)GetValue(CaptureDragUpdateCommandProperty);
+            set => SetValue(CaptureDragUpdateCommandProperty, value);
+        }
+
+        public ICommand? CaptureDragCompleteCommand
+        {
+            get => (ICommand?)GetValue(CaptureDragCompleteCommandProperty);
+            set => SetValue(CaptureDragCompleteCommandProperty, value);
         }
 
         public int? SelectionStartSecond
@@ -260,18 +401,6 @@ namespace SzMVC.Views
             set => SetValue(HighlightedChannelIndexProperty, value);
         }
 
-        public bool PlaybackMarkerRunning
-        {
-            get => (bool)GetValue(PlaybackMarkerRunningProperty);
-            set => SetValue(PlaybackMarkerRunningProperty, value);
-        }
-
-        public int PlaybackMarkerDurationSeconds
-        {
-            get => (int)GetValue(PlaybackMarkerDurationSecondsProperty);
-            set => SetValue(PlaybackMarkerDurationSecondsProperty, value);
-        }
-
         /// <summary>
         /// All confirmed seizure selections. EEGPlot draws a darker box for
         /// any entry whose time range overlaps the current window.
@@ -289,50 +418,213 @@ namespace SzMVC.Views
         public EEGPlot()
         {
             InitializeComponent();
+            PlotCanvas.Background = PlotSurfaceBrush;
             PlotCanvas.SizeChanged += (_, __) => ScheduleRedraw();
             PlotCanvas.MouseLeftButtonDown += OnPlotMouseLeftButtonDown;
-            playbackMarkerTimer.Interval = TimeSpan.FromMilliseconds(16);
-            playbackMarkerTimer.Tick += OnPlaybackMarkerTimerTick;
+            PlotCanvas.MouseMove += OnPlotMouseMove;
+            PlotCanvas.MouseLeftButtonUp += OnPlotMouseLeftButtonUp;
+            PlotCanvas.LostMouseCapture += OnPlotLostMouseCapture;
+            Unloaded += (_, __) => ReleasePlaybackMarker();
         }
 
-        /// <summary>
-        /// Translates a left-button click on the canvas into a
-        /// <see cref="SeizureCapturePoint"/> and forwards it to the ViewModel
-        /// via <see cref="CapturePointCommand"/>.
-        ///
-        /// The View does no first-click / second-click state tracking.
-        /// All selection logic lives in the ViewModel.
-        /// </summary>
         private void OnPlotMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
         {
-            if (ChannelData == null || ChannelData.Length == 0) return;
-            if (WindowSeconds <= 0) return;
+            Point mousePoint = e.GetPosition(PlotCanvas);
+
+            if (!TryCreateCapturePoint(mousePoint, out SeizureCapturePoint capturePoint))
+                return;
+
+            if (!IsSeizureCaptureMode)
+            {
+                if (CapturePointCommand?.CanExecute(capturePoint) == true)
+                    CapturePointCommand.Execute(capturePoint);
+
+                return;
+            }
+
+            if (CaptureDragStartCommand?.CanExecute(capturePoint) != true)
+                return;
+
+            isCaptureDragActive = true;
+            captureDragChannelIndex = capturePoint.ChannelIndex;
+            lastCaptureDragPoint = capturePoint;
+
+            PlotCanvas.CaptureMouse();
+            CaptureDragStartCommand.Execute(capturePoint);
+            e.Handled = true;
+        }
+
+        private void OnPlotMouseMove(
+            object sender,
+            global::System.Windows.Input.MouseEventArgs e)
+        {
+            if (!isCaptureDragActive || e.LeftButton != MouseButtonState.Pressed)
+                return;
+
+            Point mousePoint = e.GetPosition(PlotCanvas);
+
+            if (!TryCreateCapturePoint(
+                    mousePoint,
+                    out SeizureCapturePoint capturePoint,
+                    captureDragChannelIndex,
+                    clampHorizontalPosition: true))
+            {
+                return;
+            }
+
+            lastCaptureDragPoint = capturePoint;
+
+            if (CaptureDragUpdateCommand?.CanExecute(capturePoint) == true)
+                CaptureDragUpdateCommand.Execute(capturePoint);
+
+            e.Handled = true;
+        }
+
+        private void OnPlotMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (!isCaptureDragActive)
+                return;
+
+            Point mousePoint = e.GetPosition(PlotCanvas);
+            SeizureCapturePoint? releasePoint = null;
+
+            if (TryCreateCapturePoint(
+                    mousePoint,
+                    out SeizureCapturePoint currentPoint,
+                    captureDragChannelIndex,
+                    clampHorizontalPosition: true))
+            {
+                releasePoint = currentPoint;
+            }
+            else
+            {
+                releasePoint = lastCaptureDragPoint;
+            }
+
+            FinishCaptureDrag(releasePoint);
+            e.Handled = true;
+        }
+
+        private void OnPlotLostMouseCapture(
+            object sender,
+            global::System.Windows.Input.MouseEventArgs e)
+        {
+            // Any capture loss ends the drag. Capture can be stolen while the
+            // button is still down (for example by Alt+Tab or a dialog).
+            if (isCaptureDragActive)
+                FinishCaptureDrag(lastCaptureDragPoint);
+        }
+
+        private void FinishCaptureDrag(SeizureCapturePoint? releasePoint)
+        {
+            if (!isCaptureDragActive)
+                return;
+
+            isCaptureDragActive = false;
+
+            if (PlotCanvas.IsMouseCaptured)
+                PlotCanvas.ReleaseMouseCapture();
+
+            captureDragChannelIndex = -1;
+            lastCaptureDragPoint = null;
+
+            if (releasePoint != null &&
+                CaptureDragCompleteCommand?.CanExecute(releasePoint) == true)
+            {
+                CaptureDragCompleteCommand.Execute(releasePoint);
+            }
+        }
+
+        private bool TryCreateCapturePoint(
+            Point point,
+            out SeizureCapturePoint capturePoint,
+            int? fixedChannelIndex = null,
+            bool clampHorizontalPosition = false)
+        {
+            capturePoint = null!;
+
+            if (ChannelData == null || ChannelData.Length == 0)
+                return false;
+
+            if (WindowSeconds <= 0)
+                return false;
 
             double canvasWidth = PlotCanvas.ActualWidth;
             double canvasHeight = PlotCanvas.ActualHeight;
-            double plotWidth = canvasWidth - LabelColumnWidth;
-
-            if (plotWidth <= 0 || canvasHeight <= 0) return;
-
-            Point point = e.GetPosition(PlotCanvas);
-
-            // Ignore clicks inside the label column.
-            if (point.X < LabelColumnWidth) return;
-
-            // Determine which channel row was clicked.
             int channelCount = ChannelData.Length;
-            double rowHeight = canvasHeight / channelCount;
-            int channelIndex = Math.Max(0, Math.Min((int)(point.Y / rowHeight), channelCount - 1));
+            SpectrogramLayout spectrogramLayout = default;
+            bool isDedicatedSpectrogramView =
+                TryGetSpectrogramChannelIndex(channelCount, out int spectrogramChannelIndex) &&
+                TryCreateSpectrogramLayout(canvasWidth, canvasHeight, out spectrogramLayout);
+            double plotLeft = isDedicatedSpectrogramView
+                ? spectrogramLayout.SpectrogramBounds.Left
+                : LabelColumnWidth;
+            double plotWidth = isDedicatedSpectrogramView
+                ? spectrogramLayout.SpectrogramBounds.Width
+                : canvasWidth - LabelColumnWidth;
 
-            // Convert x position to an absolute recording second.
-            double xInsidePlot = point.X - LabelColumnWidth;
-            double secondsInsideWindow = xInsidePlot / plotWidth * WindowSeconds;
-            int absoluteSecond = StartSecond + (int)Math.Round(secondsInsideWindow);
+            if (plotWidth <= 0 || canvasHeight <= 0)
+                return false;
 
-            SeizureCapturePoint capturePoint = new SeizureCapturePoint(channelIndex, absoluteSecond);
+            if (!clampHorizontalPosition && point.X < plotLeft)
+                return false;
 
-            if (CapturePointCommand?.CanExecute(capturePoint) == true)
-                CapturePointCommand.Execute(capturePoint);
+            int channelIndex;
+
+            if (isDedicatedSpectrogramView)
+            {
+                if (fixedChannelIndex.HasValue &&
+                    fixedChannelIndex.Value != spectrogramChannelIndex)
+                {
+                    return false;
+                }
+
+                channelIndex = spectrogramChannelIndex;
+            }
+            else
+            {
+                int[] visibleChannels = GetVisibleChannelIndices(channelCount);
+
+                if (visibleChannels.Length == 0)
+                    return false;
+
+                if (fixedChannelIndex.HasValue)
+                {
+                    channelIndex = Math.Max(0, Math.Min(fixedChannelIndex.Value, channelCount - 1));
+
+                    if (GetVisibleRowIndex(channelIndex, visibleChannels) < 0)
+                        return false;
+                }
+                else
+                {
+                    double rowHeight = canvasHeight / visibleChannels.Length;
+                    int visibleRow = Math.Max(
+                        0,
+                        Math.Min((int)(point.Y / rowHeight), visibleChannels.Length - 1));
+                    channelIndex = visibleChannels[visibleRow];
+                }
+            }
+
+            double xInsidePlot = point.X - plotLeft;
+
+            if (clampHorizontalPosition)
+                xInsidePlot = Math.Max(0, Math.Min(xInsidePlot, plotWidth));
+            else if (xInsidePlot < 0 || xInsidePlot > plotWidth)
+                return false;
+
+            // Treat each displayed second as one equal-width horizontal bin.
+            // The right edge belongs to the final visible second, not the
+            // first second of the next page.
+            int visibleSecondOffset = Math.Min(
+                WindowSeconds - 1,
+                (int)Math.Floor(xInsidePlot / plotWidth * WindowSeconds));
+            int absoluteSecond = StartSecond + Math.Max(0, visibleSecondOffset);
+
+            capturePoint = new SeizureCapturePoint(
+                channelIndex,
+                absoluteSecond,
+                StartSecond);
+            return true;
         }
 
         /// <summary>
@@ -358,7 +650,17 @@ namespace SzMVC.Views
         /// (e.g. from RenderAtSecond) are coalesced into a single canvas rebuild.
         /// </summary>
         private static void OnPlotDataChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
-            => ((EEGPlot)d).ScheduleRedraw();
+        {
+            EEGPlot plot = (EEGPlot)d;
+
+            // A new recording clears/replaces its labels before the first data
+            // window arrives. Reset only then; ordinary playback windows keep the
+            // startup scale fixed.
+            if (e.Property == ChannelLabelsProperty)
+                plot.ResetRawReferenceAmplitudes();
+
+            plot.ScheduleRedraw();
+        }
 
         private static void OnOverlayDataChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
             => ((EEGPlot)d).ScheduleOverlayRedraw();
@@ -395,12 +697,18 @@ namespace SzMVC.Views
             double canvasHeight = PlotCanvas.ActualHeight;
             double plotWidth = canvasWidth - LabelColumnWidth;
 
+            if (TryGetSpectrogramChannelIndex(data.Length, out _) &&
+                TryCreateSpectrogramLayout(canvasWidth, canvasHeight, out SpectrogramLayout layout))
+            {
+                plotWidth = layout.SpectrogramBounds.Width;
+            }
+
             if (canvasWidth <= 0 || canvasHeight <= 0 || plotWidth <= 0) return;
 
             RemoveOverlayElements();
             DrawSelectionOverlay(canvasWidth, canvasHeight, plotWidth);
 
-            if (PlaybackMarkerRunning)
+            if (IsPlaybackMarkerVisible)
             {
                 EnsurePlaybackMarkerLine();
                 UpdatePlaybackMarkerLine();
@@ -440,23 +748,87 @@ namespace SzMVC.Views
             if (canvasWidth <= 0 || canvasHeight <= 0) return;
 
             int channelCount = data.Length;
-            double rowHeight = canvasHeight / channelCount;
             double plotWidth = canvasWidth - LabelColumnWidth;
 
-            for (int c = 0; c < channelCount; c++)
+            if (!UseSignalNormalization)
+                EnsureRawReferenceAmplitudes(data);
+
+            if (TryGetSpectrogramChannelIndex(channelCount, out int spectrogramChannelIndex) &&
+                TryCreateSpectrogramLayout(canvasWidth, canvasHeight, out SpectrogramLayout spectrogramLayout))
             {
-                double rowTop = c * rowHeight;
+                DrawDedicatedSpectrogramView(
+                    data[spectrogramChannelIndex],
+                    spectrogramChannelIndex,
+                    spectrogramLayout);
+                DrawSelectionOverlay(
+                    canvasWidth,
+                    canvasHeight,
+                    spectrogramLayout.SpectrogramBounds.Width);
+
+                if (IsPlaybackMarkerVisible)
+                {
+                    playbackMarkerLine = null;
+                    EnsurePlaybackMarkerLine();
+                    UpdatePlaybackMarkerLine();
+                }
+
+                return;
+            }
+
+            int[] visibleChannels = GetVisibleChannelIndices(channelCount);
+
+            if (visibleChannels.Length == 0)
+            {
+                DrawNoChannelsSelectedMessage(canvasWidth, canvasHeight);
+                DrawTimeAxis(canvasWidth, canvasHeight, plotWidth);
+                return;
+            }
+
+            double rowHeight = canvasHeight / visibleChannels.Length;
+
+            // Row surfaces are drawn in a first pass so the shared time guides
+            // can sit behind every trace and label. The same rowHeight continues
+            // to drive capture hit-testing, overlays, and waveform containment.
+            if (!AllowChannelOverlap)
+            {
+                for (int visibleRow = 0; visibleRow < visibleChannels.Length; visibleRow++)
+                {
+                    DrawChannelRowBackground(
+                        visibleRow,
+                        visibleRow * rowHeight,
+                        rowHeight,
+                        canvasWidth);
+                }
+
+                DrawMajorTimeGuides(canvasHeight, plotWidth);
+            }
+
+            for (int visibleRow = 0; visibleRow < visibleChannels.Length; visibleRow++)
+            {
+                int channelIndex = visibleChannels[visibleRow];
+                double rowTop = visibleRow * rowHeight;
                 double rowCenter = rowTop + rowHeight / 2.0;
 
-                DrawRowDivider(rowTop, canvasWidth);
-                DrawChannelLabel(c, rowCenter);
-                DrawChannelTrace(data[c], c, rowCenter, rowHeight, plotWidth);
+                if (!AllowChannelOverlap)
+                    DrawRowDivider(rowTop, canvasWidth);
+
+                DrawChannelLabel(channelIndex, rowCenter, isSpectrogramRow: false);
+                DrawChannelTrace(
+                    data[channelIndex],
+                    channelIndex,
+                    rowCenter,
+                    rowHeight,
+                    plotWidth);
             }
+
+            // In overlap mode no channel dividers or boxes are drawn. This keeps
+            // overlapping traces visually continuous and avoids the vertical box edge
+            // that previously appeared at the start of the waveform area.
 
             DrawTimeAxis(canvasWidth, canvasHeight, plotWidth);
             DrawSelectionOverlay(canvasWidth, canvasHeight, plotWidth);
 
-            if (PlaybackMarkerRunning)
+            if (IsPlaybackMarkerVisible)
             {
                 playbackMarkerLine = null;
                 EnsurePlaybackMarkerLine();
@@ -464,48 +836,500 @@ namespace SzMVC.Views
             }
         }
 
+        private bool IsChannelVisible(int channelIndex)
+        {
+            if (channelIndex < 0)
+                return false;
+
+            bool[] visibility = ChannelVisibility;
+
+            if (visibility == null || channelIndex >= visibility.Length)
+                return true;
+
+            return visibility[channelIndex];
+        }
+
+        private int[] GetVisibleChannelIndices(int channelCount)
+        {
+            if (channelCount <= 0)
+                return Array.Empty<int>();
+
+            List<int> visible = new List<int>(channelCount);
+
+            for (int channelIndex = 0; channelIndex < channelCount; channelIndex++)
+            {
+                if (IsChannelVisible(channelIndex))
+                    visible.Add(channelIndex);
+            }
+
+            return visible.ToArray();
+        }
+
+        private bool TryGetSpectrogramChannelIndex(int channelCount, out int channelIndex)
+        {
+            channelIndex = SpectrogramChannelIndex ?? -1;
+            return channelIndex >= 0 && channelIndex < channelCount;
+        }
+
+        private static bool TryCreateSpectrogramLayout(
+            double canvasWidth,
+            double canvasHeight,
+            out SpectrogramLayout layout)
+        {
+            layout = default;
+            double plotWidth = canvasWidth - SpectrogramPlotLeft - SpectrogramRightMargin;
+            double availableHeight =
+                canvasHeight -
+                SpectrogramTopMargin -
+                SpectrogramBottomMargin -
+                SpectrogramPanelGap;
+
+            if (plotWidth <= 1.0 || availableHeight <= 80.0)
+                return false;
+
+            double signalHeight = Math.Max(
+                SpectrogramSignalMinimumHeight,
+                Math.Min(
+                    SpectrogramSignalMaximumHeight,
+                    canvasHeight * SpectrogramSignalHeightFraction));
+
+            // On unusually short windows, preserve a usable heat map rather than
+            // allowing the minimum signal height to consume the upper panel.
+            signalHeight = Math.Min(signalHeight, availableHeight * 0.35);
+            double spectrogramHeight = availableHeight - signalHeight;
+
+            if (spectrogramHeight <= 40.0 || signalHeight <= 20.0)
+                return false;
+
+            Rect spectrogramBounds = new Rect(
+                SpectrogramPlotLeft,
+                SpectrogramTopMargin,
+                plotWidth,
+                spectrogramHeight);
+            Rect signalBounds = new Rect(
+                SpectrogramPlotLeft,
+                spectrogramBounds.Bottom + SpectrogramPanelGap,
+                plotWidth,
+                signalHeight);
+
+            layout = new SpectrogramLayout(spectrogramBounds, signalBounds);
+            return true;
+        }
+
+        private static int GetVisibleRowIndex(int channelIndex, IReadOnlyList<int> visibleChannels)
+        {
+            for (int row = 0; row < visibleChannels.Count; row++)
+            {
+                if (visibleChannels[row] == channelIndex)
+                    return row;
+            }
+
+            return -1;
+        }
+
+        private void DrawNoChannelsSelectedMessage(double canvasWidth, double canvasHeight)
+        {
+            TextBlock message = new TextBlock
+            {
+                Text = "No EEG channels selected. Use EEG channel visibility on the video screen to show channels.",
+                FontSize = 15,
+                FontFamily = new FontFamily("Segoe UI"),
+                Foreground = MutedTextBrush,
+                TextWrapping = TextWrapping.Wrap,
+                Width = Math.Max(120.0, canvasWidth - 80.0),
+                TextAlignment = TextAlignment.Center,
+                IsHitTestVisible = false
+            };
+
+            Canvas.SetLeft(message, 40.0);
+            Canvas.SetTop(message, Math.Max(20.0, canvasHeight / 2.0 - 20.0));
+            PlotCanvas.Children.Add(message);
+        }
+
         /// <summary>
         /// Draws the channel label in the label column.
         /// Uses <see cref="EegLabel.Resolve"/> for the fallback "CH{n}" label
         /// so the logic is not duplicated across the codebase.
         /// </summary>
-        private void DrawChannelLabel(int channelIndex, double rowCenter)
+        private void DrawChannelLabel(int channelIndex, double rowCenter, bool isSpectrogramRow)
         {
             string label = EegLabel.Resolve(ChannelLabels, channelIndex);
+            string displayText = isSpectrogramRow
+                ? $"{label}\n0-{Math.Max(0, SampleRate / 2)} Hz"
+                : label;
 
             TextBlock tb = new TextBlock
             {
-                Text = label,
-                FontSize = 10,
-                Foreground = Brushes.Black,
-                Width = LabelColumnWidth - 4,
-                TextAlignment = TextAlignment.Right
+                Text = displayText,
+                FontSize = isSpectrogramRow ? 8 : 10,
+                FontFamily = new FontFamily("Consolas"),
+                FontWeight = FontWeights.SemiBold,
+                Foreground = BrightTextBrush,
+                Background = ChannelLabelBackgroundBrush,
+                Padding = new Thickness(2, 1, 2, 1),
+                Width = LabelColumnWidth - 6,
+                TextAlignment = TextAlignment.Center,
+                TextWrapping = TextWrapping.NoWrap,
+                IsHitTestVisible = false
             };
 
-            Canvas.SetLeft(tb, 2);
-            Canvas.SetTop(tb, rowCenter - 7);
+            Canvas.SetLeft(tb, 3);
+            Canvas.SetTop(tb, rowCenter - (isSpectrogramRow ? 13 : 9));
             PlotCanvas.Children.Add(tb);
+        }
+
+        private void DrawDedicatedSpectrogramView(
+            int[] samples,
+            int channelIndex,
+            SpectrogramLayout layout)
+        {
+            string channelLabel = EegLabel.Resolve(ChannelLabels, channelIndex);
+            DrawSpectrogramPanel(samples, layout.SpectrogramBounds);
+            DrawSpectrogramFrequencyAxis(layout.SpectrogramBounds);
+            DrawPanelTimeAxis(layout.SpectrogramBounds);
+
+            DrawSignalPanelBackground(layout.SignalBounds);
+            DrawChannelTrace(
+                samples,
+                channelIndex,
+                layout.SignalBounds.Top + layout.SignalBounds.Height / 2.0,
+                layout.SignalBounds.Height,
+                layout.SignalBounds.Width,
+                layout.SignalBounds.Left,
+                forceContained: true);
+            DrawSignalAxis(layout.SignalBounds, channelLabel);
+            DrawPanelTimeAxis(layout.SignalBounds);
+
+            TextBlock title = new TextBlock
+            {
+                Text = $"{channelLabel} Spectrogram",
+                FontSize = 13,
+                FontFamily = new FontFamily("Segoe UI"),
+                FontWeight = FontWeights.Bold,
+                Foreground = BrightTextBrush,
+                Width = layout.SpectrogramBounds.Width,
+                TextAlignment = TextAlignment.Center,
+                IsHitTestVisible = false
+            };
+
+            Canvas.SetLeft(title, layout.SpectrogramBounds.Left);
+            Canvas.SetTop(title, 2.0);
+            PlotCanvas.Children.Add(title);
+        }
+
+        private void DrawSpectrogramPanel(int[] samples, Rect bounds)
+        {
+            BitmapSource? bitmap = GetSpectrogramBitmap(samples);
+
+            if (bitmap != null)
+            {
+                WpfImage spectrogramImage = new WpfImage
+                {
+                    Source = bitmap,
+                    Width = bounds.Width,
+                    Height = bounds.Height,
+                    Stretch = Stretch.Fill,
+                    SnapsToDevicePixels = true,
+                    IsHitTestVisible = false
+                };
+
+                RenderOptions.SetBitmapScalingMode(
+                    spectrogramImage,
+                    BitmapScalingMode.HighQuality);
+                Canvas.SetLeft(spectrogramImage, bounds.Left);
+                Canvas.SetTop(spectrogramImage, bounds.Top);
+                PlotCanvas.Children.Add(spectrogramImage);
+            }
+            else
+            {
+                TextBlock unavailable = new TextBlock
+                {
+                    Text = "Spectrogram unavailable for this window.",
+                    FontSize = 14,
+                    FontFamily = new FontFamily("Segoe UI"),
+                    Foreground = MutedTextBrush,
+                    Width = bounds.Width,
+                    TextAlignment = TextAlignment.Center,
+                    IsHitTestVisible = false
+                };
+
+                Canvas.SetLeft(unavailable, bounds.Left);
+                Canvas.SetTop(unavailable, bounds.Top + bounds.Height / 2.0 - 10.0);
+                PlotCanvas.Children.Add(unavailable);
+            }
+
+            Rectangle border = new Rectangle
+            {
+                Width = bounds.Width,
+                Height = bounds.Height,
+                Stroke = PanelBorderBrush,
+                StrokeThickness = 1.0,
+                Fill = Brushes.Transparent,
+                IsHitTestVisible = false
+            };
+
+            Canvas.SetLeft(border, bounds.Left);
+            Canvas.SetTop(border, bounds.Top);
+            PlotCanvas.Children.Add(border);
+        }
+
+        private BitmapSource? GetSpectrogramBitmap(int[] samples)
+        {
+            if (samples == null || samples.Length == 0 || SampleRate <= 0)
+                return null;
+
+            if (!ReferenceEquals(cachedSpectrogramSamples, samples) ||
+                cachedSpectrogramSampleRate != SampleRate ||
+                cachedSpectrogramBitmap == null)
+            {
+                cachedSpectrogramSamples = samples;
+                cachedSpectrogramSampleRate = SampleRate;
+                cachedSpectrogramBitmap = SpectrogramRenderer.CreateBitmap(samples, SampleRate);
+            }
+
+            return cachedSpectrogramBitmap;
+        }
+
+        private void DrawSpectrogramFrequencyAxis(Rect bounds)
+        {
+            double maximumFrequencyHz = Math.Min(
+                SpectrogramDisplayMaximumHz,
+                Math.Max(0.0, SampleRate / 2.0));
+
+            for (int tickIndex = 0; tickIndex <= 4; tickIndex++)
+            {
+                double fraction = tickIndex / 4.0;
+                double frequencyHz = maximumFrequencyHz * fraction;
+                double y = bounds.Bottom - fraction * bounds.Height;
+
+                PlotCanvas.Children.Add(new Line
+                {
+                    X1 = bounds.Left - 5.0,
+                    X2 = bounds.Right,
+                    Y1 = y,
+                    Y2 = y,
+                    Stroke = tickIndex == 0 || tickIndex == 4
+                        ? PanelBorderBrush
+                        : TimeGuideBrush,
+                    StrokeThickness = tickIndex == 0 || tickIndex == 4 ? 1.0 : 0.6,
+                    Opacity = tickIndex == 0 || tickIndex == 4 ? 1.0 : 0.45,
+                    IsHitTestVisible = false
+                });
+
+                TextBlock tickLabel = new TextBlock
+                {
+                    Text = $"{frequencyHz:0}",
+                    FontSize = 10,
+                    FontFamily = new FontFamily("Consolas"),
+                    Foreground = MutedTextBrush,
+                    Width = 34.0,
+                    TextAlignment = TextAlignment.Right,
+                    IsHitTestVisible = false
+                };
+
+                Canvas.SetLeft(tickLabel, bounds.Left - 42.0);
+                Canvas.SetTop(tickLabel, y - 7.0);
+                PlotCanvas.Children.Add(tickLabel);
+            }
+
+            DrawVerticalAxisTitle(
+                "Frequency (Hz)",
+                3.0,
+                bounds.Top + bounds.Height / 2.0);
+        }
+
+        private void DrawSignalPanelBackground(Rect bounds)
+        {
+            Rectangle background = new Rectangle
+            {
+                Width = bounds.Width,
+                Height = bounds.Height,
+                Fill = EvenRowFill,
+                Stroke = PanelBorderBrush,
+                StrokeThickness = 1.0,
+                IsHitTestVisible = false
+            };
+
+            Canvas.SetLeft(background, bounds.Left);
+            Canvas.SetTop(background, bounds.Top);
+            PlotCanvas.Children.Add(background);
+
+            PlotCanvas.Children.Add(new Line
+            {
+                X1 = bounds.Left,
+                X2 = bounds.Right,
+                Y1 = bounds.Top + bounds.Height / 2.0,
+                Y2 = bounds.Top + bounds.Height / 2.0,
+                Stroke = RowSeparatorBrush,
+                StrokeThickness = 0.6,
+                IsHitTestVisible = false
+            });
+        }
+
+        private void DrawSignalAxis(Rect bounds, string channelLabel)
+        {
+            double centerY = bounds.Top + bounds.Height / 2.0;
+            TextBlock zeroLabel = new TextBlock
+            {
+                Text = "0",
+                FontSize = 10,
+                FontFamily = new FontFamily("Consolas"),
+                Foreground = MutedTextBrush,
+                Width = 22.0,
+                TextAlignment = TextAlignment.Right,
+                IsHitTestVisible = false
+            };
+
+            Canvas.SetLeft(zeroLabel, bounds.Left - 30.0);
+            Canvas.SetTop(zeroLabel, centerY - 7.0);
+            PlotCanvas.Children.Add(zeroLabel);
+
+            DrawVerticalAxisTitle(
+                "Amplitude (raw)",
+                3.0,
+                centerY);
+
+            TextBlock signalTitle = new TextBlock
+            {
+                Text = $"{channelLabel} EEG signal",
+                FontSize = 11,
+                FontFamily = new FontFamily("Consolas"),
+                FontWeight = FontWeights.Bold,
+                Foreground = BrightTextBrush,
+                Background = ChannelLabelBackgroundBrush,
+                Padding = new Thickness(4, 1, 4, 1),
+                IsHitTestVisible = false
+            };
+
+            Canvas.SetLeft(signalTitle, bounds.Left + 6.0);
+            Canvas.SetTop(signalTitle, bounds.Top + 3.0);
+            PlotCanvas.Children.Add(signalTitle);
+        }
+
+        private void DrawPanelTimeAxis(Rect bounds)
+        {
+            if (WindowSeconds <= 0)
+                return;
+
+            foreach (int secondOffset in CreateMajorTimeOffsets(WindowSeconds))
+            {
+                double fraction = secondOffset / (double)WindowSeconds;
+                double x = bounds.Left + fraction * bounds.Width;
+
+                PlotCanvas.Children.Add(new Line
+                {
+                    X1 = x,
+                    X2 = x,
+                    Y1 = bounds.Top,
+                    Y2 = bounds.Bottom + 5.0,
+                    Stroke = TimeGuideBrush,
+                    StrokeThickness = 0.6,
+                    Opacity = secondOffset == 0 || secondOffset == WindowSeconds
+                        ? 0.9
+                        : 0.25,
+                    IsHitTestVisible = false
+                });
+
+                TextBlock tickLabel = new TextBlock
+                {
+                    Text = $"{StartSecond + secondOffset}s",
+                    FontSize = 9,
+                    FontFamily = new FontFamily("Consolas"),
+                    Foreground = MutedTextBrush,
+                    IsHitTestVisible = false
+                };
+
+                tickLabel.Measure(new global::System.Windows.Size(
+                    double.PositiveInfinity,
+                    double.PositiveInfinity));
+                double labelLeft = Math.Max(
+                    bounds.Left,
+                    Math.Min(
+                        x - tickLabel.DesiredSize.Width / 2.0,
+                        bounds.Right - tickLabel.DesiredSize.Width));
+                Canvas.SetLeft(tickLabel, labelLeft);
+                Canvas.SetTop(tickLabel, bounds.Bottom + 4.0);
+                PlotCanvas.Children.Add(tickLabel);
+            }
+
+            TextBlock axisTitle = new TextBlock
+            {
+                Text = "Time (s)",
+                FontSize = 10,
+                FontFamily = new FontFamily("Segoe UI"),
+                FontWeight = FontWeights.Bold,
+                Foreground = BrightTextBrush,
+                Width = bounds.Width,
+                TextAlignment = TextAlignment.Center,
+                IsHitTestVisible = false
+            };
+
+            Canvas.SetLeft(axisTitle, bounds.Left);
+            Canvas.SetTop(axisTitle, bounds.Bottom + 19.0);
+            PlotCanvas.Children.Add(axisTitle);
+        }
+
+        private static IReadOnlyList<int> CreateMajorTimeOffsets(int windowSeconds)
+        {
+            List<int> offsets = new List<int>();
+            int majorStep = windowSeconds <= 10
+                ? 2
+                : windowSeconds <= 30
+                    ? 5
+                    : 10;
+
+            for (int second = 0; second <= windowSeconds; second += majorStep)
+                offsets.Add(second);
+
+            if (offsets.Count == 0 || offsets[offsets.Count - 1] != windowSeconds)
+                offsets.Add(windowSeconds);
+
+            return offsets;
+        }
+
+        private void DrawVerticalAxisTitle(string text, double left, double centerY)
+        {
+            TextBlock title = new TextBlock
+            {
+                Text = text,
+                FontSize = 10,
+                FontFamily = new FontFamily("Segoe UI"),
+                FontWeight = FontWeights.Bold,
+                Foreground = BrightTextBrush,
+                LayoutTransform = new RotateTransform(-90.0),
+                IsHitTestVisible = false
+            };
+
+            title.Measure(new global::System.Windows.Size(
+                double.PositiveInfinity,
+                double.PositiveInfinity));
+            Canvas.SetLeft(title, left);
+            Canvas.SetTop(title, centerY - title.DesiredSize.Height / 2.0);
+            PlotCanvas.Children.Add(title);
         }
 
         /// <summary>
         /// Builds and adds a frozen StreamGeometry path for one channel's samples.
         ///
-        /// Normalisation: each channel is normalised independently using its own
-        /// min and max, so every trace fills its row regardless of absolute
-        /// amplitude. This is a display-only normalisation — the raw sample values
-        /// in ChannelData are not modified.
+        /// Raw mode is the default. It uses each Int32 sample directly relative to
+        /// zero and applies the recording's RMS-limited reference amplitude.
+        /// Later amplitude changes are preserved as playback advances, while one
+        /// isolated saturated sample no longer defines the scale.
         ///
-        /// Flat channels (all samples identical) are drawn as a horizontal line
-        /// through the row centre to avoid division by zero.
+        /// Normalized mode retains the original behavior: each channel is scaled
+        /// independently from its own minimum and maximum in the current window.
+        /// This is display-only; ChannelData is never modified in either mode.
         ///
-        /// Single-pass min/max: the array is scanned once to find both min and max.
-        /// Using LINQ Min() and Max() would scan the array twice.
-        ///
-        /// StreamGeometry + Freeze: faster than Polyline/PointCollection because
-        /// WPF skips re-tessellation on frozen geometries and bypasses hit-testing
-        /// overhead from the PointCollection change-notification system.
+        /// StreamGeometry + Freeze is used for efficient dense EEG rendering.
         /// </summary>
-        private void DrawChannelTrace(int[] samples, int channelIndex, double rowCenter, double rowHeight, double plotWidth)
+        private void DrawChannelTrace(
+            int[] samples,
+            int channelIndex,
+            double rowCenter,
+            double rowHeight,
+            double plotWidth,
+            double plotLeft = LabelColumnWidth,
+            bool forceContained = false)
         {
             if (samples == null || samples.Length == 0) return;
 
@@ -513,24 +1337,63 @@ namespace SzMVC.Views
             double rowTop = rowCenter - rowHeight / 2.0;
             double rowBottom = rowTop + rowHeight;
 
-            int min = samples[0];
-            int max = samples[0];
-            foreach (int v in samples)
+            int min = 0;
+            int max = 0;
+            long range = 0;
+            bool flat = false;
+
+            if (UseSignalNormalization)
             {
-                if (v < min) min = v;
-                if (v > max) max = v;
+                min = samples[0];
+                max = samples[0];
+
+                foreach (int value in samples)
+                {
+                    if (value < min) min = value;
+                    if (value > max) max = value;
+                }
+
+                range = (long)max - min;
+                flat = range == 0;
             }
 
-            int range = max - min;
-            bool flat = range == 0;
+            double usableHalfHeight = Math.Max(1.0, rowHeight / 2.0 - 1.0);
+            double containedTop = rowTop + 1.0;
+            double containedBottom = rowBottom - 1.0;
+            bool isContained = forceContained || !AllowChannelOverlap;
+
+            double ToUnclampedY(int sample)
+            {
+                double displayValue;
+
+                if (UseSignalNormalization)
+                {
+                    displayValue = flat
+                        ? 0.0
+                        : (sample - (double)min) / range - 0.5;
+
+                    return rowCenter - displayValue * rowHeight * zoomFactor;
+                }
+
+                // This is the inverse of BuildHourlyAutoZoomFactors. The
+                // RMS-limited hourly display amplitude lands at 95% of the
+                // usable half-row. Hidden channels still enlarge rowHeight.
+                displayValue = sample / GetRawReferenceAmplitude();
+                return rowCenter -
+                    displayValue *
+                    usableHalfHeight *
+                    zoomFactor /
+                    AutoZoomReferenceFactor;
+            }
 
             double ToY(int sample)
             {
-                double normalised = flat ? 0.0 : (sample - min) / (double)range - 0.5;
-                double y = rowCenter - normalised * rowHeight * AmplitudeScale * zoomFactor;
+                double y = ToUnclampedY(sample);
 
-                // Keep high zoom values from spilling into neighboring channel rows.
-                return Math.Max(rowTop + 1, Math.Min(rowBottom - 1, y));
+                if (isContained)
+                    return Math.Max(containedTop, Math.Min(containedBottom, y));
+
+                return Math.Max(1.0, Math.Min(PlotCanvas.ActualHeight - 1.0, y));
             }
 
             int visibleColumns = Math.Max(2, (int)Math.Ceiling(plotWidth));
@@ -540,7 +1403,7 @@ namespace SzMVC.Views
             {
                 // Do not draw more horizontal detail than the screen can show.
                 // For dense EEG windows this reduces tens of thousands of points
-                // per channel down to roughly one min/max envelope per pixel column.
+                // per channel to roughly one min/max envelope per pixel column.
                 if (samples.Length > visibleColumns * 2)
                 {
                     int columnCount = Math.Min(visibleColumns, samples.Length);
@@ -563,7 +1426,7 @@ namespace SzMVC.Views
                             if (sample > bucketMax) bucketMax = sample;
                         }
 
-                        double x = LabelColumnWidth +
+                        double x = plotLeft +
                                    column / (double)Math.Max(1, columnCount - 1) * plotWidth;
 
                         ctx.BeginFigure(new Point(x, ToY(bucketMin)), isFilled: false, isClosed: false);
@@ -573,12 +1436,13 @@ namespace SzMVC.Views
                 else
                 {
                     double xStep = plotWidth / Math.Max(1, samples.Length - 1);
-                    ctx.BeginFigure(new Point(LabelColumnWidth, ToY(samples[0])), isFilled: false, isClosed: false);
+                    ctx.BeginFigure(new Point(plotLeft, ToY(samples[0])), isFilled: false, isClosed: false);
 
                     for (int i = 1; i < samples.Length; i++)
                     {
+                        double x = plotLeft + i * xStep;
                         ctx.LineTo(
-                            new Point(LabelColumnWidth + i * xStep, ToY(samples[i])),
+                            new Point(x, ToY(samples[i])),
                             isStroked: true,
                             isSmoothJoin: false);
                     }
@@ -590,10 +1454,108 @@ namespace SzMVC.Views
             PlotCanvas.Children.Add(new Path
             {
                 Data = geom,
-                Stroke = Brushes.DarkBlue,
-                StrokeThickness = 0.8,
+                Stroke = SignalStrokeBrush,
+                StrokeThickness = 1.1,
+                StrokeLineJoin = PenLineJoin.Round,
                 IsHitTestVisible = false
             });
+        }
+
+        /// <summary>
+        /// Reads the recording-wide RMS-limited reference supplied by MainWindowViewModel.
+        /// The payload uses the first ChannelData.Length elements for slider values
+        /// and the next element for this non-channel reference. If an older main
+        /// ViewModel supplies no reference, the same current-window peak-with-an-RMS-
+        /// ceiling calculation is used as a compatibility fallback.
+        /// </summary>
+        private void EnsureRawReferenceAmplitudes(int[][] data)
+        {
+            double[] zoomPayload = ChannelZoomFactors;
+
+            if (zoomPayload != null && zoomPayload.Length > data.Length)
+            {
+                double suppliedReference = zoomPayload[data.Length];
+
+                if (!double.IsNaN(suppliedReference) &&
+                    !double.IsInfinity(suppliedReference) &&
+                    suppliedReference > 0.0)
+                {
+                    rawReferenceAmplitude = suppliedReference;
+                    return;
+                }
+            }
+
+            double sharedReference = 1.0;
+
+            for (int channelIndex = 0; channelIndex < data.Length; channelIndex++)
+            {
+                string channelLabel = channelIndex < ChannelLabels.Length
+                    ? ChannelLabels[channelIndex]
+                    : string.Empty;
+
+                // Match the auto-zoom calculation: a physical channel labeled
+                // exactly "E" is empty and must not establish the shared scale.
+                if (string.Equals(
+                        channelLabel?.Trim(),
+                        "E",
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                int[] samples = data[channelIndex];
+                double reference = CalculateRawReferenceAmplitude(samples);
+
+                if (reference > sharedReference)
+                    sharedReference = reference;
+            }
+
+            rawReferenceAmplitude = Math.Max(1.0, sharedReference);
+        }
+
+        private static double CalculateRawReferenceAmplitude(int[] samples)
+        {
+            if (samples == null || samples.Length == 0)
+                return 1.0;
+
+            double mean = 0.0;
+            double squaredDeviationSum = 0.0;
+            long absolutePeak = 0;
+
+            for (int i = 0; i < samples.Length; i++)
+            {
+                double sample = samples[i];
+                double delta = sample - mean;
+                mean += delta / (i + 1.0);
+                squaredDeviationSum += delta * (sample - mean);
+
+                long magnitude = Math.Abs((long)samples[i]);
+
+                if (magnitude > absolutePeak)
+                    absolutePeak = magnitude;
+            }
+
+            double rms = Math.Sqrt(Math.Max(
+                0.0,
+                squaredDeviationSum / samples.Length));
+            double rmsArtifactLimit = rms * RawRmsArtifactLimitMultiplier;
+
+            if (double.IsNaN(rmsArtifactLimit) ||
+                double.IsInfinity(rmsArtifactLimit) ||
+                rmsArtifactLimit <= 0.0)
+            {
+                return 1.0;
+            }
+
+            return Math.Max(1.0, Math.Min(absolutePeak, rmsArtifactLimit));
+        }
+
+        private double GetRawReferenceAmplitude()
+            => Math.Max(1.0, rawReferenceAmplitude);
+
+        private void ResetRawReferenceAmplitudes()
+        {
+            rawReferenceAmplitude = 1.0;
         }
 
         private double GetChannelZoomFactor(int channelIndex)
@@ -601,14 +1563,65 @@ namespace SzMVC.Views
             double[] factors = ChannelZoomFactors;
 
             if (factors == null || channelIndex < 0 || channelIndex >= factors.Length)
-                return 1.0;
+                return AutoZoomReferenceFactor;
 
             double factor = factors[channelIndex];
 
             if (double.IsNaN(factor) || double.IsInfinity(factor))
-                return 1.0;
+                return AutoZoomReferenceFactor;
 
-            return Math.Max(0.25, Math.Min(4.0, factor));
+            return Math.Max(ChannelZoomSetting.MinimumZoomFactor, factor);
+        }
+
+        /// <summary>
+        /// Draws one non-interactive channel lane. It is deliberately omitted in
+        /// overlap mode so the existing continuous, overlapping presentation is
+        /// still available without changing its behavior.
+        /// </summary>
+        private void DrawChannelRowBackground(
+            int visibleRow,
+            double rowTop,
+            double rowHeight,
+            double canvasWidth)
+        {
+            Rectangle background = new Rectangle
+            {
+                Width = canvasWidth,
+                Height = Math.Max(0.0, rowHeight),
+                Fill = visibleRow % 2 == 0 ? EvenRowFill : OddRowFill,
+                IsHitTestVisible = false
+            };
+
+            Canvas.SetLeft(background, 0.0);
+            Canvas.SetTop(background, rowTop);
+            PlotCanvas.Children.Add(background);
+        }
+
+        /// <summary>
+        /// Adds subtle major guides behind the waveforms without changing the
+        /// existing absolute-time ruler or its seconds-to-pixels calculation.
+        /// </summary>
+        private void DrawMajorTimeGuides(double canvasHeight, double plotWidth)
+        {
+            if (WindowSeconds <= 0 || plotWidth <= 0.0)
+                return;
+
+            foreach (int secondOffset in CreateMajorTimeOffsets(WindowSeconds))
+            {
+                double x = LabelColumnWidth +
+                           secondOffset / (double)WindowSeconds * plotWidth;
+
+                PlotCanvas.Children.Add(new Line
+                {
+                    X1 = x,
+                    X2 = x,
+                    Y1 = 0.0,
+                    Y2 = canvasHeight,
+                    Stroke = TimeGuideBrush,
+                    StrokeThickness = 0.6,
+                    IsHitTestVisible = false
+                });
+            }
         }
 
         /// <summary>
@@ -617,7 +1630,9 @@ namespace SzMVC.Views
         /// </summary>
         private void DrawRowDivider(double rowTop, double canvasWidth)
         {
-            if (rowTop <= 0) return;
+            // Defensive guard: overlap mode must never draw ordinary channel
+            // separators, even if this method is called from another render path.
+            if (AllowChannelOverlap || rowTop <= 0) return;
 
             PlotCanvas.Children.Add(new Line
             {
@@ -625,8 +1640,8 @@ namespace SzMVC.Views
                 Y1 = rowTop,
                 X2 = canvasWidth,
                 Y2 = rowTop,
-                Stroke = Brushes.LightGray,
-                StrokeThickness = 0.5,
+                Stroke = RowSeparatorBrush,
+                StrokeThickness = 0.7,
                 IsHitTestVisible = false
             });
         }
@@ -648,16 +1663,22 @@ namespace SzMVC.Views
             {
                 double x = LabelColumnWidth + s * pixelsPerSecond;
 
-                PlotCanvas.Children.Add(new Line
+                // The s == 0 tick sits exactly at LabelColumnWidth. Skip only
+                // that tick in overlap mode so there is no vertical stroke beside
+                // the channel names. Other time ticks remain unchanged.
+                if (!(AllowChannelOverlap && s == 0))
                 {
-                    X1 = x,
-                    Y1 = canvasHeight - 14,
-                    X2 = x,
-                    Y2 = canvasHeight,
-                    Stroke = Brushes.Gray,
-                    StrokeThickness = 0.8,
-                    IsHitTestVisible = false
-                });
+                    PlotCanvas.Children.Add(new Line
+                    {
+                        X1 = x,
+                        Y1 = canvasHeight - 14,
+                        X2 = x,
+                        Y2 = canvasHeight,
+                        Stroke = TimeGuideBrush,
+                        StrokeThickness = 0.7,
+                        IsHitTestVisible = false
+                    });
+                }
 
                 if (s % 10 == 0)
                 {
@@ -665,7 +1686,10 @@ namespace SzMVC.Views
                     {
                         Text = $"{StartSecond + s}s",
                         FontSize = 9,
-                        Foreground = Brushes.Gray
+                        FontFamily = new FontFamily("Consolas"),
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = MutedTextBrush,
+                        IsHitTestVisible = false
                     };
 
                     Canvas.SetLeft(label, x + 2);
@@ -675,12 +1699,17 @@ namespace SzMVC.Views
             }
         }
 
-        private void DrawHighlightedChannelOverlay(int channelCount, double rowHeight, double plotWidth)
+        private void DrawHighlightedChannelOverlay(
+            IReadOnlyList<int> visibleChannels,
+            double rowHeight,
+            double plotWidth)
         {
             if (HighlightedChannelIndex is not int channelIndex)
                 return;
 
-            if (channelIndex < 0 || channelIndex >= channelCount)
+            int visibleRow = GetVisibleRowIndex(channelIndex, visibleChannels);
+
+            if (visibleRow < 0)
                 return;
 
             var highlightRect = new Rectangle
@@ -688,13 +1717,15 @@ namespace SzMVC.Views
                 Width = plotWidth,
                 Height = rowHeight,
                 Fill = HighlightedChannelFill,
-                Stroke = HighlightedChannelStroke,
-                StrokeThickness = 2.5,
+                // In overlap mode keep only the translucent highlight fill.
+                // An outline would recreate horizontal/vertical row boundaries.
+                Stroke = AllowChannelOverlap ? null : HighlightedChannelStroke,
+                StrokeThickness = AllowChannelOverlap ? 0.0 : 2.5,
                 IsHitTestVisible = false
             };
 
             Canvas.SetLeft(highlightRect, LabelColumnWidth);
-            Canvas.SetTop(highlightRect, channelIndex * rowHeight);
+            Canvas.SetTop(highlightRect, visibleRow * rowHeight);
             AddOverlayElement(highlightRect);
         }
 
@@ -710,11 +1741,26 @@ namespace SzMVC.Views
             if (WindowSeconds <= 0) return;
 
             int channelCount = ChannelData.Length;
-            double rowHeight = canvasHeight / channelCount;
+
+            if (TryGetSpectrogramChannelIndex(channelCount, out int spectrogramChannelIndex) &&
+                TryCreateSpectrogramLayout(canvasWidth, canvasHeight, out SpectrogramLayout spectrogramLayout))
+            {
+                DrawDedicatedSpectrogramOverlay(
+                    spectrogramChannelIndex,
+                    spectrogramLayout.SignalBounds);
+                return;
+            }
+
+            int[] visibleChannels = GetVisibleChannelIndices(channelCount);
+
+            if (visibleChannels.Length == 0)
+                return;
+
+            double rowHeight = canvasHeight / visibleChannels.Length;
             double pixelsPerSecond = plotWidth / WindowSeconds;
             int windowEnd = StartSecond + WindowSeconds;
 
-            DrawHighlightedChannelOverlay(channelCount, rowHeight, plotWidth);
+            DrawHighlightedChannelOverlay(visibleChannels, rowHeight, plotWidth);
 
             if (SavedSelections != null)
             {
@@ -727,7 +1773,11 @@ namespace SzMVC.Views
                     if (saved.ChannelIndex < 0 || saved.ChannelIndex >= channelCount)
                         continue;
 
-                    double savedRowTop = saved.ChannelIndex * rowHeight;
+                    int savedVisibleRow = GetVisibleRowIndex(saved.ChannelIndex, visibleChannels);
+                    if (savedVisibleRow < 0)
+                        continue;
+
+                    double savedRowTop = savedVisibleRow * rowHeight;
 
                     // Clamp to visible window so partial overlaps don't draw off-canvas.
                     int clampedStart = Math.Max(saved.StartSecond, StartSecond);
@@ -736,27 +1786,41 @@ namespace SzMVC.Views
                     double sx1 = LabelColumnWidth + (clampedStart - StartSecond) * pixelsPerSecond;
                     double sx2 = LabelColumnWidth + (clampedEnd - StartSecond) * pixelsPerSecond;
                     double sWidth = sx2 - sx1;
+                    double savedVerticalInset = Math.Min(
+                        4.0,
+                        Math.Max(0.0, (rowHeight - 1.0) / 2.0));
 
                     if (sWidth < 1) continue;
 
                     var savedRect = new Rectangle
                     {
                         Width = sWidth,
-                        Height = rowHeight,
+                        Height = Math.Max(1.0, rowHeight - savedVerticalInset * 2.0),
                         Fill = SavedSelectionFill,
                         Stroke = SavedSelectionStroke,
                         StrokeThickness = 1.5,
-                        IsHitTestVisible = false
+                        RadiusX = 2.0,
+                        RadiusY = 2.0,
+                        IsHitTestVisible = true,
+                        ToolTip = "Right-click to delete this saved seizure"
                     };
+                    AttachSavedSelectionContextMenu(savedRect, saved);
                     Canvas.SetLeft(savedRect, sx1);
-                    Canvas.SetTop(savedRect, savedRowTop);
+                    Canvas.SetTop(savedRect, savedRowTop + savedVerticalInset);
                     AddOverlayElement(savedRect);
                 }
             }
 
             if (SelectionStartSecond == null || SelectionChannelIndex == null) return;
 
-            double rowTop = SelectionChannelIndex.Value * rowHeight;
+            int selectionVisibleRow = GetVisibleRowIndex(
+                SelectionChannelIndex.Value,
+                visibleChannels);
+
+            if (selectionVisibleRow < 0)
+                return;
+
+            double rowTop = selectionVisibleRow * rowHeight;
 
             int start = SelectionStartSecond.Value;
             int end = SelectionEndSecond ?? start;
@@ -775,16 +1839,21 @@ namespace SzMVC.Views
             if (right < plotLeft || left > plotRight) return;
 
             double width = right - left;
+            double activeVerticalInset = Math.Min(
+                4.0,
+                Math.Max(0.0, (rowHeight - 1.0) / 2.0));
 
             if (width < 2)
             {
+                double lineVerticalInset = Math.Min(3.0, activeVerticalInset);
+
                 AddOverlayElement(new Line
                 {
                     X1 = left,
                     X2 = left,
-                    Y1 = rowTop,
-                    Y2 = rowTop + rowHeight,
-                    Stroke = Brushes.Red,
+                    Y1 = rowTop + lineVerticalInset,
+                    Y2 = rowTop + rowHeight - lineVerticalInset,
+                    Stroke = SelectionStrokeBrush,
                     StrokeThickness = 2,
                     IsHitTestVisible = false
                 });
@@ -794,132 +1863,456 @@ namespace SzMVC.Views
             var rect = new Rectangle
             {
                 Width = width,
-                Height = rowHeight,
+                Height = Math.Max(1.0, rowHeight - activeVerticalInset * 2.0),
                 Fill = ActiveSelectionFill,
-                Stroke = Brushes.Red,
-                StrokeThickness = 1.2,
+                Stroke = SelectionStrokeBrush,
+                StrokeThickness = 2.0,
+                RadiusX = 2.0,
+                RadiusY = 2.0,
                 IsHitTestVisible = false
             };
             Canvas.SetLeft(rect, left);
-            Canvas.SetTop(rect, rowTop);
+            Canvas.SetTop(rect, rowTop + activeVerticalInset);
             AddOverlayElement(rect);
         }
 
-        private static void OnPlaybackMarkerChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+        private void DrawDedicatedSpectrogramOverlay(
+            int channelIndex,
+            Rect signalBounds)
+        {
+            if (HighlightedChannelIndex == channelIndex)
+            {
+                Rectangle highlight = new Rectangle
+                {
+                    Width = signalBounds.Width,
+                    Height = signalBounds.Height,
+                    Fill = HighlightedChannelFill,
+                    Stroke = HighlightedChannelStroke,
+                    StrokeThickness = 2.0,
+                    IsHitTestVisible = false
+                };
+
+                Canvas.SetLeft(highlight, signalBounds.Left);
+                Canvas.SetTop(highlight, signalBounds.Top);
+                AddOverlayElement(highlight);
+            }
+
+            if (SavedSelections != null)
+            {
+                foreach (SavedSeizureSelection saved in SavedSelections)
+                {
+                    if (saved.ChannelIndex != channelIndex)
+                        continue;
+
+                    AddDedicatedTimeRangeOverlay(
+                        signalBounds,
+                        saved.StartSecond,
+                        saved.EndSecond,
+                        SavedSelectionFill,
+                        SavedSelectionStroke,
+                        1.5,
+                        saved);
+                }
+            }
+
+            if (SelectionStartSecond == null ||
+                SelectionChannelIndex != channelIndex)
+            {
+                return;
+            }
+
+            AddDedicatedTimeRangeOverlay(
+                signalBounds,
+                SelectionStartSecond.Value,
+                SelectionEndSecond ?? SelectionStartSecond.Value,
+                ActiveSelectionFill,
+                SelectionStrokeBrush,
+                2.0);
+        }
+
+        private void AddDedicatedTimeRangeOverlay(
+            Rect signalBounds,
+            int startSecond,
+            int endSecond,
+            System.Windows.Media.Brush fill,
+            System.Windows.Media.Brush stroke,
+            double strokeThickness,
+            SavedSeizureSelection? savedSelection = null)
+        {
+            int windowEnd = StartSecond + WindowSeconds;
+
+            if (endSecond < StartSecond || startSecond > windowEnd)
+                return;
+
+            int clampedStart = Math.Max(StartSecond, Math.Min(startSecond, windowEnd));
+            int clampedEnd = Math.Max(StartSecond, Math.Min(endSecond, windowEnd));
+            double x1 = signalBounds.Left +
+                        (clampedStart - StartSecond) /
+                        (double)WindowSeconds * signalBounds.Width;
+            double x2 = signalBounds.Left +
+                        (clampedEnd - StartSecond) /
+                        (double)WindowSeconds * signalBounds.Width;
+            double left = Math.Min(x1, x2);
+            double width = Math.Abs(x2 - x1);
+
+            if (width < 2.0)
+            {
+                Line savedLine = new Line
+                {
+                    X1 = left,
+                    X2 = left,
+                    Y1 = signalBounds.Top,
+                    Y2 = signalBounds.Bottom,
+                    Stroke = stroke,
+                    StrokeThickness = Math.Max(2.0, strokeThickness),
+                    IsHitTestVisible = savedSelection != null,
+                    ToolTip = savedSelection == null
+                        ? null
+                        : "Right-click to delete this saved seizure"
+                };
+
+                if (savedSelection != null)
+                    AttachSavedSelectionContextMenu(savedLine, savedSelection);
+
+                AddOverlayElement(savedLine);
+                return;
+            }
+
+            Rectangle overlay = new Rectangle
+            {
+                Width = width,
+                Height = signalBounds.Height,
+                Fill = fill,
+                Stroke = stroke,
+                StrokeThickness = strokeThickness,
+                RadiusX = 2.0,
+                RadiusY = 2.0,
+                IsHitTestVisible = savedSelection != null,
+                ToolTip = savedSelection == null
+                    ? null
+                    : "Right-click to delete this saved seizure"
+            };
+
+            if (savedSelection != null)
+                AttachSavedSelectionContextMenu(overlay, savedSelection);
+
+            Canvas.SetLeft(overlay, left);
+            Canvas.SetTop(overlay, signalBounds.Top);
+            AddOverlayElement(overlay);
+        }
+
+        private void AttachSavedSelectionContextMenu(
+            FrameworkElement element,
+            SavedSeizureSelection selection)
+        {
+            var deleteItem = new WpfMenuItem
+            {
+                Header = "Delete seizure"
+            };
+
+            deleteItem.Click += (_, __) =>
+                SavedSeizureDeleteRequested?.Invoke(
+                    this,
+                    new SavedSeizureDeleteRequestedEventArgs(selection));
+
+            var contextMenu = new WpfContextMenu();
+            contextMenu.Items.Add(deleteItem);
+            element.ContextMenu = contextMenu;
+        }
+
+        // ── Authoritative playback marker ────────────────────────────────────
+
+        // ── Dependency properties ─────────────────────────────────────────────
+
+        /// <summary>
+        /// Supplies the exact fractional recording position, in seconds. Bind
+        /// this to a delegate over PlaybackService.GetCurrentPositionSeconds.
+        /// This is the only value that positions the marker.
+        /// </summary>
+        public static readonly DependencyProperty PlaybackPositionProviderProperty =
+            DependencyProperty.Register(
+                nameof(PlaybackPositionProvider),
+                typeof(Func<double>),
+                typeof(EEGPlot),
+                new PropertyMetadata(null, OnPlaybackMarkerSourceChanged));
+
+        /// <summary>
+        /// Whole-second fallback used only when no position provider is bound.
+        /// It never re-anchors anything; it just requests a repaint so a seek
+        /// made while playback is stopped still moves the line.
+        /// </summary>
+        public static readonly DependencyProperty PlaybackSecondProperty =
+            DependencyProperty.Register(
+                nameof(PlaybackSecond),
+                typeof(int),
+                typeof(EEGPlot),
+                new PropertyMetadata(0, OnPlaybackMarkerSourceChanged));
+
+        /// <summary>
+        /// True while the shared clock is running. This controls only whether the
+        /// marker is repainted every frame; it does not control visibility and it
+        /// never moves the marker.
+        /// </summary>
+        public static readonly DependencyProperty PlaybackMarkerRunningProperty =
+            DependencyProperty.Register(
+                nameof(PlaybackMarkerRunning),
+                typeof(bool),
+                typeof(EEGPlot),
+                new PropertyMetadata(false, OnPlaybackMarkerRunningChanged));
+
+        /// <summary>
+        /// Whether the marker is drawn at all. Defaults to true so the playhead
+        /// remains visible while paused.
+        /// </summary>
+        public static readonly DependencyProperty IsPlaybackMarkerVisibleProperty =
+            DependencyProperty.Register(
+                nameof(IsPlaybackMarkerVisible),
+                typeof(bool),
+                typeof(EEGPlot),
+                new PropertyMetadata(true, OnPlaybackMarkerVisibilityChanged));
+
+        public Func<double>? PlaybackPositionProvider
+        {
+            get => (Func<double>?)GetValue(PlaybackPositionProviderProperty);
+            set => SetValue(PlaybackPositionProviderProperty, value);
+        }
+
+        public int PlaybackSecond
+        {
+            get => (int)GetValue(PlaybackSecondProperty);
+            set => SetValue(PlaybackSecondProperty, value);
+        }
+
+        public bool PlaybackMarkerRunning
+        {
+            get => (bool)GetValue(PlaybackMarkerRunningProperty);
+            set => SetValue(PlaybackMarkerRunningProperty, value);
+        }
+
+        public bool IsPlaybackMarkerVisible
+        {
+            get => (bool)GetValue(IsPlaybackMarkerVisibleProperty);
+            set => SetValue(IsPlaybackMarkerVisibleProperty, value);
+        }
+
+        // ── State ─────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// The marker is repainted from WPF's render loop rather than from a
+        /// DispatcherTimer, so queued timer callbacks cannot compete with EEG
+        /// redraws on the UI dispatcher.
+        /// </summary>
+        private bool isPlaybackMarkerRenderingSubscribed;
+
+        private Line? playbackMarkerLine;
+
+        /// <summary>Last x written to the line, used to skip no-op invalidation.</summary>
+        private double lastPlaybackMarkerX = double.NaN;
+
+        // ── Property callbacks ────────────────────────────────────────────────
+
+        private static void OnPlaybackMarkerSourceChanged(
+            DependencyObject d, DependencyPropertyChangedEventArgs e)
+            => ((EEGPlot)d).UpdatePlaybackMarkerLine();
+
+        private static void OnPlaybackMarkerRunningChanged(
+            DependencyObject d, DependencyPropertyChangedEventArgs e)
         {
             EEGPlot plot = (EEGPlot)d;
 
             if ((bool)e.NewValue)
-                plot.StartPlaybackMarker();
+                plot.AttachPlaybackMarkerRendering();
             else
-                plot.StopPlaybackMarker();
-        }
+                plot.DetachPlaybackMarkerRendering();
 
-        private static void OnPlaybackSecondChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
-        {
-            EEGPlot plot = (EEGPlot)d;
-
-            plot.markerAnchorSecond = (int)e.NewValue;
-            plot.markerStartTime = DateTime.Now;
+            // Repaint once either way. Starting playback must not move the line,
+            // and stopping it must leave the line exactly where it stopped.
             plot.UpdatePlaybackMarkerLine();
         }
 
-        private static void OnPlaybackMarkerTimingChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+        private static void OnPlaybackMarkerVisibilityChanged(
+            DependencyObject d, DependencyPropertyChangedEventArgs e)
         {
             EEGPlot plot = (EEGPlot)d;
+            bool visible = (bool)e.NewValue;
 
-            plot.markerAnchorSecond = plot.PlaybackSecond;
-            plot.markerStartTime = DateTime.Now;
+            if (!visible)
+            {
+                plot.DetachPlaybackMarkerRendering();
+
+                if (plot.playbackMarkerLine != null)
+                    plot.playbackMarkerLine.Visibility = Visibility.Collapsed;
+
+                return;
+            }
+
+            plot.EnsurePlaybackMarkerLine();
+
+            if (plot.playbackMarkerLine != null)
+                plot.playbackMarkerLine.Visibility = Visibility.Visible;
+
+            if (plot.PlaybackMarkerRunning)
+                plot.AttachPlaybackMarkerRendering();
+
             plot.UpdatePlaybackMarkerLine();
         }
 
-        private void StartPlaybackMarker()
+        // ── Rendering ─────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Reads the authoritative playback position. Falls back to the whole
+        /// second only when no provider has been bound, which happens in the
+        /// designer and in unit tests.
+        /// </summary>
+        private double GetPlaybackPositionSeconds()
         {
-            markerAnchorSecond = PlaybackSecond;
-            markerStartTime = DateTime.Now;
+            Func<double>? provider = PlaybackPositionProvider;
+
+            if (provider != null)
+            {
+                double value = provider();
+
+                if (!double.IsNaN(value) && !double.IsInfinity(value))
+                    return value;
+            }
+
+            return PlaybackSecond;
+        }
+
+        private void AttachPlaybackMarkerRendering()
+        {
+            if (isPlaybackMarkerRenderingSubscribed || !IsPlaybackMarkerVisible)
+                return;
+
+            CompositionTarget.Rendering += OnPlaybackMarkerRendering;
+            isPlaybackMarkerRenderingSubscribed = true;
+        }
+
+        private void DetachPlaybackMarkerRendering()
+        {
+            if (!isPlaybackMarkerRenderingSubscribed)
+                return;
+
+            CompositionTarget.Rendering -= OnPlaybackMarkerRendering;
+            isPlaybackMarkerRenderingSubscribed = false;
+        }
+
+        /// <summary>
+        /// Call this from the control's Unloaded handler. CompositionTarget is a
+        /// static event and keeps the control alive until it is detached.
+        /// </summary>
+        private void ReleasePlaybackMarker()
+        {
+            DetachPlaybackMarkerRendering();
             playbackMarkerLine = null;
-            EnsurePlaybackMarkerLine();
-            UpdatePlaybackMarkerLine();
-            playbackMarkerTimer.Start();
+            lastPlaybackMarkerX = double.NaN;
         }
 
-        private void StopPlaybackMarker()
-        {
-            playbackMarkerTimer.Stop();
-
-            if (playbackMarkerLine != null)
-                playbackMarkerLine.Visibility = Visibility.Collapsed;
-        }
+        private void OnPlaybackMarkerRendering(object? sender, EventArgs e)
+            => UpdatePlaybackMarkerLine();
 
         private void EnsurePlaybackMarkerLine()
         {
-            if (playbackMarkerLine != null) return;
+            if (playbackMarkerLine != null)
+                return;
 
             playbackMarkerLine = new Line
             {
                 Y1 = 0,
                 Y2 = PlotCanvas.ActualHeight,
-                Stroke = Brushes.LimeGreen,
+                Stroke = PlaybackMarkerBrush,
                 StrokeThickness = 3,
+                Visibility = IsPlaybackMarkerVisible
+                    ? Visibility.Visible
+                    : Visibility.Collapsed,
                 IsHitTestVisible = false
             };
 
             PlotCanvas.Children.Add(playbackMarkerLine);
             Panel.SetZIndex(playbackMarkerLine, 999);
+            lastPlaybackMarkerX = double.NaN;
+            UpdatePlaybackMarkerVerticalBounds();
         }
 
-        private void OnPlaybackMarkerTimerTick(object? sender, EventArgs e)
-            => UpdatePlaybackMarkerLine();
-
-        private void UpdatePlaybackMarkerLine()
+        private void UpdatePlaybackMarkerVerticalBounds()
         {
-            if (!PlaybackMarkerRunning || WindowSeconds <= 0)
+            if (playbackMarkerLine == null)
                 return;
 
+            int channelCount = ChannelData?.Length ?? 0;
+
+            if (TryGetSpectrogramChannelIndex(channelCount, out _) &&
+                TryCreateSpectrogramLayout(
+                    PlotCanvas.ActualWidth,
+                    PlotCanvas.ActualHeight,
+                    out SpectrogramLayout layout))
+            {
+                playbackMarkerLine.Y1 = layout.SpectrogramBounds.Top;
+                playbackMarkerLine.Y2 = layout.SignalBounds.Bottom;
+                return;
+            }
+
+            playbackMarkerLine.Y1 = 0.0;
+            playbackMarkerLine.Y2 = PlotCanvas.ActualHeight;
+        }
+
+        /// <summary>
+        /// Positions the marker from the shared playback clock. Safe to call on
+        /// every rendered frame, from a property callback, or from Redraw.
+        /// </summary>
+        private void UpdatePlaybackMarkerLine()
+        {
+            if (!IsPlaybackMarkerVisible)
+                return;
+
+            int windowSeconds = WindowSeconds;
+
+            if (windowSeconds <= 0)
+                return;
+
+            double canvasWidth = PlotCanvas.ActualWidth;
             double canvasHeight = PlotCanvas.ActualHeight;
-            double plotWidth = PlotCanvas.ActualWidth - LabelColumnWidth;
+            double plotLeft = LabelColumnWidth;
+            double plotWidth = canvasWidth - LabelColumnWidth;
+
+            if (TryGetSpectrogramChannelIndex(ChannelData?.Length ?? 0, out _) &&
+                TryCreateSpectrogramLayout(
+                    canvasWidth,
+                    canvasHeight,
+                    out SpectrogramLayout layout))
+            {
+                plotLeft = layout.SpectrogramBounds.Left;
+                plotWidth = layout.SpectrogramBounds.Width;
+            }
 
             if (canvasHeight <= 0 || plotWidth <= 0)
                 return;
 
             EnsurePlaybackMarkerLine();
 
-            double elapsed = Math.Max(0, (DateTime.Now - markerStartTime).TotalSeconds);
-            double secondsIntoWindow;
+            if (playbackMarkerLine == null)
+                return;
 
-            // In fast mode PlaybackMarkerDurationSeconds is the short screen-change
-            // delay, so sweep across the displayed window during that delay.
-            // In real-time mode it equals the window length, so use the absolute
-            // PlaybackSecond and keep the marker aligned with the video clock.
-            bool fastSweep = PlaybackMarkerDurationSeconds > 0 &&
-                             PlaybackMarkerDurationSeconds < WindowSeconds;
+            // One clock, one formula, both speeds. The clamp only engages while an
+            // asynchronous window render has not yet published its new StartSecond.
+            double secondsIntoWindow = GetPlaybackPositionSeconds() - StartSecond;
+            secondsIntoWindow = Math.Max(0.0, Math.Min(windowSeconds, secondsIntoWindow));
 
-            if (fastSweep)
+            double x = plotLeft + (secondsIntoWindow / windowSeconds) * plotWidth;
+
+            if (!double.IsNaN(lastPlaybackMarkerX) &&
+                Math.Abs(lastPlaybackMarkerX - x) < 0.05)
             {
-                double progress = elapsed / Math.Max(1, PlaybackMarkerDurationSeconds);
-                progress = Math.Max(0, Math.Min(1, progress));
-                secondsIntoWindow = progress * WindowSeconds;
-            }
-            else
-            {
-                double effectiveSecond = markerAnchorSecond + elapsed;
-                secondsIntoWindow = effectiveSecond - StartSecond;
+                return;
             }
 
-            // Clamp instead of hiding. This prevents the marker from disappearing
-            // for a fraction of a second if the UI timer and playback timer are
-            // not processed on exactly the same dispatcher frame.
-            secondsIntoWindow = Math.Max(0, Math.Min(WindowSeconds, secondsIntoWindow));
+            lastPlaybackMarkerX = x;
 
-            double x = LabelColumnWidth + (secondsIntoWindow / WindowSeconds) * plotWidth;
-
-            playbackMarkerLine!.X1 = x;
+            // During animation only the horizontal position changes. Height,
+            // visibility, and Z-order are configured when the line is created,
+            // avoiding extra WPF invalidation every frame.
+            playbackMarkerLine.X1 = x;
             playbackMarkerLine.X2 = x;
-            playbackMarkerLine.Y1 = 0;
-            playbackMarkerLine.Y2 = canvasHeight;
-            playbackMarkerLine.Visibility = Visibility.Visible;
-
-            Panel.SetZIndex(playbackMarkerLine, 999);
         }
 
     }

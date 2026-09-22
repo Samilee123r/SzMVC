@@ -1,4 +1,17 @@
-﻿using System;
+﻿/// <summary>
+/// Authors: V1:Kyle Thomson, V2:Samantha Roberts 
+/// Date: April 2026
+/// Organization: Anticonvulsant Drug Development (ADD) Program, University of Utah
+///
+/// File Contents
+/// Information read from the ACQ file is used to find the corresponding video files for each channel. 
+/// The video files are expected to be in the same folder as the ACQ file and have a specific naming 
+/// convention that includes the recording prefix, channel index, and sequence number. The 
+/// class provides methods to retrieve the available channels and the video files for each channel.
+///
+/// </summary>
+
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -19,6 +32,47 @@ namespace SzMVC.Models
         }
     }
 
+    /// <summary>
+    /// One video file placed on the shared ACQ-relative timeline. Times remain
+    /// fractional so segment boundaries do not drift after many files.
+    /// </summary>
+    public sealed class ChannelVideoTimelineSegment
+    {
+        public ChannelVideoFile Source { get; }
+        public double StartSeconds { get; }
+        public double DurationSeconds { get; }
+        public double EndSeconds => StartSeconds + DurationSeconds;
+
+        public ChannelVideoTimelineSegment(
+            ChannelVideoFile source,
+            double startSeconds,
+            double durationSeconds)
+        {
+            Source = source ?? throw new ArgumentNullException(nameof(source));
+
+            if (double.IsNaN(startSeconds) ||
+                double.IsInfinity(startSeconds) ||
+                startSeconds < 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(startSeconds),
+                    "Timeline start must be finite and non-negative.");
+            }
+
+            if (double.IsNaN(durationSeconds) ||
+                double.IsInfinity(durationSeconds) ||
+                durationSeconds <= 0)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(durationSeconds),
+                    "Timeline duration must be finite and greater than zero.");
+            }
+
+            StartSeconds = startSeconds;
+            DurationSeconds = durationSeconds;
+        }
+    }
+
     public sealed class ChannelVideoCatalog
     {
         private static readonly string[] VideoExtensions =
@@ -26,30 +80,45 @@ namespace SzMVC.Models
             ".mp4", ".avi", ".mov", ".mkv", ".wmv", ".mpg", ".mpeg"
         };
 
-        private readonly Dictionary<int, List<ChannelVideoFile>> filesByChannel;
+        private readonly Dictionary<int, IReadOnlyList<ChannelVideoFile>> filesByChannel;
+        private readonly IReadOnlyList<int> availableChannels;
 
         public static ChannelVideoCatalog Empty { get; } =
-            new ChannelVideoCatalog(string.Empty, string.Empty, new Dictionary<int, List<ChannelVideoFile>>());
+            new ChannelVideoCatalog(
+                string.Empty,
+                string.Empty,
+                new Dictionary<int, List<ChannelVideoFile>>(),
+                0);
 
         public string FolderPath { get; }
         public string RecordingPrefix { get; }
+        public long DirectoryWriteTicksAtScan { get; }
 
-        public IReadOnlyList<int> AvailableChannels =>
-            filesByChannel.Keys.OrderBy(channelIndex => channelIndex).ToArray();
+        public IReadOnlyList<int> AvailableChannels => availableChannels;
 
         private ChannelVideoCatalog(
             string folderPath,
             string recordingPrefix,
-            Dictionary<int, List<ChannelVideoFile>> filesByChannel)
+            Dictionary<int, List<ChannelVideoFile>> filesByChannel,
+            long directoryWriteTicksAtScan)
         {
             FolderPath = folderPath;
             RecordingPrefix = recordingPrefix;
-            this.filesByChannel = filesByChannel;
+            DirectoryWriteTicksAtScan = directoryWriteTicksAtScan;
+
+            this.filesByChannel = filesByChannel.ToDictionary(
+                pair => pair.Key,
+                pair => (IReadOnlyList<ChannelVideoFile>)Array.AsReadOnly(pair.Value.ToArray()));
+
+            availableChannels = Array.AsReadOnly(
+                this.filesByChannel.Keys
+                    .OrderBy(channelIndex => channelIndex)
+                    .ToArray());
         }
 
         public IReadOnlyList<ChannelVideoFile> GetFilesForChannel(int channelIndex)
         {
-            return filesByChannel.TryGetValue(channelIndex, out List<ChannelVideoFile>? files)
+            return filesByChannel.TryGetValue(channelIndex, out IReadOnlyList<ChannelVideoFile>? files)
                 ? files
                 : Array.Empty<ChannelVideoFile>();
         }
@@ -67,9 +136,14 @@ namespace SzMVC.Models
                 return new ChannelVideoCatalog(
                     folder,
                     prefix,
-                    new Dictionary<int, List<ChannelVideoFile>>());
+                    new Dictionary<int, List<ChannelVideoFile>>(),
+                    0);
             }
 
+            // Store the generation observed before enumeration. If the folder
+            // changes during the scan, the exporter sees a mismatch on its next
+            // lookup and refreshes instead of accepting a stale snapshot.
+            long directoryWriteTicksAtScan = Directory.GetLastWriteTimeUtc(folder).Ticks;
             Dictionary<int, List<ChannelVideoFile>> grouped = new Dictionary<int, List<ChannelVideoFile>>();
 
             foreach (string filePath in Directory.EnumerateFiles(folder))
@@ -97,7 +171,11 @@ namespace SzMVC.Models
                 });
             }
 
-            return new ChannelVideoCatalog(folder, prefix, grouped);
+            return new ChannelVideoCatalog(
+                folder,
+                prefix,
+                grouped,
+                directoryWriteTicksAtScan);
         }
 
         private static string GetRecordingPrefix(string acqPath)
