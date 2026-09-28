@@ -81,24 +81,79 @@ namespace SzMVC.Views
         private const double SpectrogramDisplayMaximumHz = 100.0;
 
         // Signal-screen palette. These brushes are frozen because Redraw creates
-        // many lightweight shapes while playback advances.
-        private static readonly System.Windows.Media.Brush PlotSurfaceBrush = CreateFrozenBrush(Color.FromRgb(0x0C, 0x12, 0x20));
-        private static readonly System.Windows.Media.Brush EvenRowFill = CreateFrozenBrush(Color.FromRgb(0x0B, 0x10, 0x17));
-        private static readonly System.Windows.Media.Brush OddRowFill = CreateFrozenBrush(Color.FromRgb(0x16, 0x20, 0x2E));
-        private static readonly System.Windows.Media.Brush RowSeparatorBrush = CreateFrozenBrush(Color.FromArgb(70, 0x38, 0xBD, 0xF8));
-        private static readonly System.Windows.Media.Brush TimeGuideBrush = CreateFrozenBrush(Color.FromArgb(72, 0x1E, 0x29, 0x3B));
-        private static readonly System.Windows.Media.Brush SignalStrokeBrush = CreateFrozenBrush(Color.FromRgb(0x38, 0xBD, 0xF8));
-        private static readonly System.Windows.Media.Brush BrightTextBrush = CreateFrozenBrush(Color.FromRgb(0xE2, 0xE8, 0xF0));
-        private static readonly System.Windows.Media.Brush MutedTextBrush = CreateFrozenBrush(Color.FromRgb(0x94, 0xA3, 0xB8));
-        private static readonly System.Windows.Media.Brush ChannelLabelBackgroundBrush = CreateFrozenBrush(Color.FromArgb(230, 0x0C, 0x12, 0x20));
-        private static readonly System.Windows.Media.Brush PanelBorderBrush = CreateFrozenBrush(Color.FromRgb(0x33, 0x41, 0x55));
+        // many lightweight shapes while playback advances. Each themed brush has a
+        // dark and a light version; the properties below pick one from IsLightMode.
+        // Seizure boxes keep the same red in both themes so they always stand out.
+        private static readonly System.Windows.Media.Brush DarkPlotSurfaceBrush = CreateFrozenBrush(Color.FromRgb(0x0C, 0x12, 0x20));
+        private static readonly System.Windows.Media.Brush LightPlotSurfaceBrush = CreateFrozenBrush(Colors.White);
+        private static readonly System.Windows.Media.Brush DarkEvenRowFill = CreateFrozenBrush(Color.FromRgb(0x0B, 0x10, 0x17));
+        private static readonly System.Windows.Media.Brush LightEvenRowFill = CreateFrozenBrush(Colors.White);
+        private static readonly System.Windows.Media.Brush DarkOddRowFill = CreateFrozenBrush(Color.FromRgb(0x16, 0x20, 0x2E));
+        private static readonly System.Windows.Media.Brush LightOddRowFill = CreateFrozenBrush(Color.FromRgb(0xF2, 0xF2, 0xF2));
+        private static readonly System.Windows.Media.Brush DarkRowSeparatorBrush = CreateFrozenBrush(Color.FromArgb(70, 0x38, 0xBD, 0xF8));
+        private static readonly System.Windows.Media.Brush LightRowSeparatorBrush = CreateFrozenBrush(Color.FromRgb(0xB8, 0xB8, 0xB8));
+        private static readonly System.Windows.Media.Brush DarkTimeGuideBrush = CreateFrozenBrush(Color.FromArgb(72, 0x1E, 0x29, 0x3B));
+        private static readonly System.Windows.Media.Brush LightTimeGuideBrush = CreateFrozenBrush(Color.FromArgb(60, 0x00, 0x00, 0x00));
+        private static readonly System.Windows.Media.Brush DarkSignalStrokeBrush = CreateFrozenBrush(Color.FromRgb(0x38, 0xBD, 0xF8));
+        private static readonly System.Windows.Media.Brush LightSignalStrokeBrush = CreateFrozenBrush(Colors.Black);
+        private static readonly System.Windows.Media.Brush DarkBrightTextBrush = CreateFrozenBrush(Color.FromRgb(0xE2, 0xE8, 0xF0));
+        private static readonly System.Windows.Media.Brush LightBrightTextBrush = CreateFrozenBrush(Colors.Black);
+        private static readonly System.Windows.Media.Brush DarkMutedTextBrush = CreateFrozenBrush(Color.FromRgb(0x94, 0xA3, 0xB8));
+        private static readonly System.Windows.Media.Brush LightMutedTextBrush = CreateFrozenBrush(Color.FromRgb(0x55, 0x55, 0x55));
+        private static readonly System.Windows.Media.Brush DarkChannelLabelBackgroundBrush = CreateFrozenBrush(Color.FromArgb(230, 0x0C, 0x12, 0x20));
+        private static readonly System.Windows.Media.Brush LightChannelLabelBackgroundBrush = CreateFrozenBrush(Color.FromArgb(230, 0xFF, 0xFF, 0xFF));
+        private static readonly System.Windows.Media.Brush DarkPanelBorderBrush = CreateFrozenBrush(Color.FromRgb(0x33, 0x41, 0x55));
+        private static readonly System.Windows.Media.Brush LightPanelBorderBrush = CreateFrozenBrush(Color.FromRgb(0x70, 0x70, 0x70));
+        private static readonly System.Windows.Media.Brush DarkHighlightedChannelFill = CreateFrozenBrush(Color.FromArgb(28, 0x38, 0xBD, 0xF8));
+        private static readonly System.Windows.Media.Brush LightHighlightedChannelFill = CreateFrozenBrush(Color.FromArgb(28, 0x00, 0x00, 0x00));
+        private static readonly System.Windows.Media.Brush DarkHighlightedChannelStroke = CreateFrozenBrush(Color.FromArgb(210, 0x38, 0xBD, 0xF8));
+        private static readonly System.Windows.Media.Brush LightHighlightedChannelStroke = CreateFrozenBrush(Color.FromArgb(210, 0x00, 0x00, 0x00));
+        private static readonly System.Windows.Media.Brush DarkPlaybackMarkerBrush = CreateFrozenBrush(Color.FromRgb(0x34, 0xD3, 0x99));
+        private static readonly System.Windows.Media.Brush LightPlaybackMarkerBrush = CreateFrozenBrush(Color.FromRgb(0x05, 0x96, 0x69));
+
         private static readonly System.Windows.Media.Brush SelectionStrokeBrush = CreateFrozenBrush(Color.FromRgb(0xF4, 0x3F, 0x5E));
         private static readonly System.Windows.Media.Brush SavedSelectionFill = CreateFrozenBrush(Color.FromArgb(38, 0xF4, 0x3F, 0x5E));
         private static readonly System.Windows.Media.Brush SavedSelectionStroke = CreateFrozenBrush(Color.FromArgb(225, 0xF4, 0x3F, 0x5E));
         private static readonly System.Windows.Media.Brush ActiveSelectionFill = CreateFrozenBrush(Color.FromArgb(48, 0xF4, 0x3F, 0x5E));
-        private static readonly System.Windows.Media.Brush HighlightedChannelFill = CreateFrozenBrush(Color.FromArgb(28, 0x38, 0xBD, 0xF8));
-        private static readonly System.Windows.Media.Brush HighlightedChannelStroke = CreateFrozenBrush(Color.FromArgb(210, 0x38, 0xBD, 0xF8));
-        private static readonly System.Windows.Media.Brush PlaybackMarkerBrush = CreateFrozenBrush(Color.FromRgb(0x34, 0xD3, 0x99));
+
+        private System.Windows.Media.Brush PlotSurfaceBrush => IsLightMode ? LightPlotSurfaceBrush : DarkPlotSurfaceBrush;
+        private System.Windows.Media.Brush EvenRowFill => IsLightMode ? LightEvenRowFill : DarkEvenRowFill;
+        private System.Windows.Media.Brush OddRowFill => IsLightMode ? LightOddRowFill : DarkOddRowFill;
+        private System.Windows.Media.Brush RowSeparatorBrush => IsLightMode ? LightRowSeparatorBrush : DarkRowSeparatorBrush;
+        private System.Windows.Media.Brush TimeGuideBrush => IsLightMode ? LightTimeGuideBrush : DarkTimeGuideBrush;
+        private System.Windows.Media.Brush SignalStrokeBrush => IsLightMode ? LightSignalStrokeBrush : DarkSignalStrokeBrush;
+        private System.Windows.Media.Brush BrightTextBrush => IsLightMode ? LightBrightTextBrush : DarkBrightTextBrush;
+        private System.Windows.Media.Brush MutedTextBrush => IsLightMode ? LightMutedTextBrush : DarkMutedTextBrush;
+        private System.Windows.Media.Brush ChannelLabelBackgroundBrush => IsLightMode ? LightChannelLabelBackgroundBrush : DarkChannelLabelBackgroundBrush;
+        private System.Windows.Media.Brush PanelBorderBrush => IsLightMode ? LightPanelBorderBrush : DarkPanelBorderBrush;
+        private System.Windows.Media.Brush HighlightedChannelFill => IsLightMode ? LightHighlightedChannelFill : DarkHighlightedChannelFill;
+        private System.Windows.Media.Brush HighlightedChannelStroke => IsLightMode ? LightHighlightedChannelStroke : DarkHighlightedChannelStroke;
+        private System.Windows.Media.Brush PlaybackMarkerBrush => IsLightMode ? LightPlaybackMarkerBrush : DarkPlaybackMarkerBrush;
+
+        /// <summary>
+        /// Black-and-white light palette for the signal screen. Bound to
+        /// MainWindowViewModel.IsLightMode. Changing it repaints the whole plot.
+        /// </summary>
+        public static readonly DependencyProperty IsLightModeProperty =
+            DependencyProperty.Register(
+                nameof(IsLightMode), typeof(bool), typeof(EEGPlot),
+                new PropertyMetadata(false, OnThemeChanged));
+
+        public bool IsLightMode
+        {
+            get => (bool)GetValue(IsLightModeProperty);
+            set => SetValue(IsLightModeProperty, value);
+        }
+
+        private static void OnThemeChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+        {
+            EEGPlot plot = (EEGPlot)d;
+            plot.PlotCanvas.Background = plot.PlotSurfaceBrush;
+
+            // Redraw rebuilds every shape, including the playback marker line,
+            // so all of them pick up the new palette.
+            plot.ScheduleRedraw();
+        }
 
         /// <summary>
         /// True while a redraw is queued on the dispatcher but has not yet run.
@@ -121,10 +176,10 @@ namespace SzMVC.Views
         private int cachedSpectrogramSampleRate;
         private BitmapSource? cachedSpectrogramBitmap;
 
-        // MainWindowViewModel supplies the recording-wide RMS-limited reference as
-        // the final non-channel element of ChannelZoomFactors. A current-window
-        // RMS fallback keeps older coordinators safe until all replacements are
-        // installed together.
+        // MainWindowViewModel supplies the recording-wide centered, RMS-limited
+        // reference as the final non-channel element of ChannelZoomFactors. A
+        // centered current-window fallback keeps older coordinators safe until
+        // all replacements are installed together.
         private double rawReferenceAmplitude = 1.0;
 
         private readonly struct SpectrogramLayout
@@ -1311,10 +1366,10 @@ namespace SzMVC.Views
         /// <summary>
         /// Builds and adds a frozen StreamGeometry path for one channel's samples.
         ///
-        /// Raw mode is the default. It uses each Int32 sample directly relative to
-        /// zero and applies the recording's RMS-limited reference amplitude.
-        /// Later amplitude changes are preserved as playback advances, while one
-        /// isolated saturated sample no longer defines the scale.
+        /// Raw mode is the default. It subtracts the current window mean from each
+        /// Int32 sample, then applies the recording's centered RMS-limited reference
+        /// amplitude. Later amplitude changes are preserved as playback advances,
+        /// while DC offset and isolated saturated samples do not define the scale.
         ///
         /// Normalized mode retains the original behavior: each channel is scaled
         /// independently from its own minimum and maximum in the current window.
@@ -1341,6 +1396,7 @@ namespace SzMVC.Views
             int max = 0;
             long range = 0;
             bool flat = false;
+            double windowMean = 0.0;
 
             if (UseSignalNormalization)
             {
@@ -1355,6 +1411,14 @@ namespace SzMVC.Views
 
                 range = (long)max - min;
                 flat = range == 0;
+            }
+            else
+            {
+                // Raw samples are retained in ChannelData and in every exported
+                // file. Center only the display calculation so a channel's DC
+                // offset cannot pin the waveform to a contained-row boundary.
+                for (int i = 0; i < samples.Length; i++)
+                    windowMean += (samples[i] - windowMean) / (i + 1.0);
             }
 
             double usableHalfHeight = Math.Max(1.0, rowHeight / 2.0 - 1.0);
@@ -1378,7 +1442,7 @@ namespace SzMVC.Views
                 // This is the inverse of BuildHourlyAutoZoomFactors. The
                 // RMS-limited hourly display amplitude lands at 95% of the
                 // usable half-row. Hidden channels still enlarge rowHeight.
-                displayValue = sample / GetRawReferenceAmplitude();
+                displayValue = (sample - windowMean) / GetRawReferenceAmplitude();
                 return rowCenter -
                     displayValue *
                     usableHalfHeight *
@@ -1465,8 +1529,8 @@ namespace SzMVC.Views
         /// Reads the recording-wide RMS-limited reference supplied by MainWindowViewModel.
         /// The payload uses the first ChannelData.Length elements for slider values
         /// and the next element for this non-channel reference. If an older main
-        /// ViewModel supplies no reference, the same current-window peak-with-an-RMS-
-        /// ceiling calculation is used as a compatibility fallback.
+        /// ViewModel supplies no reference, the same centered current-window
+        /// peak-with-an-RMS-ceiling calculation is used as a compatibility fallback.
         /// </summary>
         private void EnsureRawReferenceAmplitudes(int[][] data)
         {
@@ -1504,7 +1568,7 @@ namespace SzMVC.Views
                 }
 
                 int[] samples = data[channelIndex];
-                double reference = CalculateRawReferenceAmplitude(samples);
+                double reference = CalculateCenteredRawReferenceAmplitude(samples);
 
                 if (reference > sharedReference)
                     sharedReference = reference;
@@ -1513,32 +1577,37 @@ namespace SzMVC.Views
             rawReferenceAmplitude = Math.Max(1.0, sharedReference);
         }
 
-        private static double CalculateRawReferenceAmplitude(int[] samples)
+        private static double CalculateCenteredRawReferenceAmplitude(int[] samples)
         {
             if (samples == null || samples.Length == 0)
                 return 1.0;
 
             double mean = 0.0;
             double squaredDeviationSum = 0.0;
-            long absolutePeak = 0;
+            int minimum = samples[0];
+            int maximum = samples[0];
 
             for (int i = 0; i < samples.Length; i++)
             {
-                double sample = samples[i];
+                int sample = samples[i];
                 double delta = sample - mean;
                 mean += delta / (i + 1.0);
                 squaredDeviationSum += delta * (sample - mean);
 
-                long magnitude = Math.Abs((long)samples[i]);
+                if (sample < minimum)
+                    minimum = sample;
 
-                if (magnitude > absolutePeak)
-                    absolutePeak = magnitude;
+                if (sample > maximum)
+                    maximum = sample;
             }
 
             double rms = Math.Sqrt(Math.Max(
                 0.0,
                 squaredDeviationSum / samples.Length));
             double rmsArtifactLimit = rms * RawRmsArtifactLimitMultiplier;
+            double centeredAbsolutePeak = Math.Max(
+                Math.Abs(minimum - mean),
+                Math.Abs(maximum - mean));
 
             if (double.IsNaN(rmsArtifactLimit) ||
                 double.IsInfinity(rmsArtifactLimit) ||
@@ -1547,7 +1616,7 @@ namespace SzMVC.Views
                 return 1.0;
             }
 
-            return Math.Max(1.0, Math.Min(absolutePeak, rmsArtifactLimit));
+            return Math.Max(1.0, Math.Min(centeredAbsolutePeak, rmsArtifactLimit));
         }
 
         private double GetRawReferenceAmplitude()

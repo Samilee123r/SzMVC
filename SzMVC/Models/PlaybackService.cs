@@ -5,12 +5,15 @@
 ///
 /// File Contents
 /// Defines the shared playback clock used to keep the EEG and video windows in sync.
-/// PlaybackService owns the application's single DispatcherTimer. The timer only
-/// publishes clock updates; it never advances time by a fixed amount.
+/// PlaybackService owns the application's single DispatcherTimer. Normal playback
+/// publishes stopwatch-derived time; fast playback commits one page boundary per
+/// completed display cycle.
 ///
-/// Playback position is derived from a monotonic Stopwatch anchor:
-/// anchor recording position + elapsed real time * playback rate. Dispatcher delays
-/// therefore postpone an update without permanently slowing the EEG clock.
+/// In normal mode, playback position is derived from a monotonic Stopwatch anchor:
+/// anchor recording position + elapsed real time. In fast mode, each timer tick
+/// advances at most one EEG page and discards any dispatcher overrun. When the
+/// requested page is actually displayed, its start becomes the new stopwatch
+/// anchor so rendering time does not shorten the configured on-screen pause.
 ///
 /// Event contract
 /// GetCurrentPositionSeconds() is the single source of truth for "where are we".
@@ -19,7 +22,7 @@
 ///
 ///   Tick            routine whole-second (or fast-window) publication
 ///   PositionChanged the whole second moved because of a pause, speed change,
-///                   step change, or delay change - not a user jump
+///                   setting change, or fast-page display - not a user jump
 ///   Seeked          the user or a command jumped the clock somewhere new
 ///
 /// Pause and speed changes deliberately do NOT raise Seeked. They are position
@@ -43,8 +46,9 @@ namespace SzMVC.Models
 
         /// <summary>
         /// Monotonic elapsed time since <see cref="_anchorPositionSeconds"/> was
-        /// captured. This stopwatch is not restarted when an ordinary timer tick
-        /// is handled, so dispatcher lateness remains part of the position.
+        /// captured. Normal-mode ticks leave this running continuously. Fast-mode
+        /// page turns restart it so dispatcher or rendering delays cannot skip a
+        /// page or consume the next page's configured display time.
         /// </summary>
         private readonly Stopwatch _playbackClock = new Stopwatch();
 
@@ -72,8 +76,9 @@ namespace SzMVC.Models
 
         /// <summary>
         /// Raised when the published whole second changed because playback was
-        /// paused or re-rated, not because the reviewer asked to move. Consumers
-        /// should follow the position but must not treat it as a user intent.
+        /// paused, re-rated, or re-anchored to a newly displayed fast-play page,
+        /// not because the reviewer asked to move. Consumers should follow the
+        /// position but must not treat it as a user intent.
         /// </summary>
         public event EventHandler<int>? PositionChanged;
 
@@ -174,10 +179,11 @@ namespace SzMVC.Models
 
         /// <summary>
         /// Returns the exact current recording position. While playback is
-        /// running, every caller reads the same monotonic stopwatch anchor.
-        /// Dispatcher ticks merely publish this value and cannot make it run slow.
-        /// While paused this returns the frozen anchor, so a playhead drawn from
-        /// this value stays exactly where the reviewer stopped it.
+        /// running, every caller reads the same stopwatch anchor. Normal mode is
+        /// continuous; fast mode deliberately re-anchors at page boundaries so
+        /// dispatcher overruns cannot skip unseen EEG. While paused this returns
+        /// the frozen anchor, so a playhead drawn from this value stays exactly
+        /// where the reviewer stopped it.
         /// </summary>
         public double GetCurrentPositionSeconds()
         {
@@ -296,14 +302,30 @@ namespace SzMVC.Models
             if (newValue == WindowStartSecond)
                 return;
 
+            int oldCurrentSecond = CurrentSecond;
             WindowStartSecond = newValue;
 
-            // Window boundaries affect timer scheduling only in fast mode.
-            // Only the next notification is rescheduled. The anchor and the
-            // stopwatch are deliberately left alone so that an asynchronous
-            // window render cannot re-phase the playback clock.
             if (IsFastMode)
-                RescheduleNextNotification();
+            {
+                // This method is called when the EEG page has actually been
+                // applied, not when its asynchronous render was merely requested.
+                // Start the configured pause now so render time cannot consume
+                // part (or all) of the page's on-screen dwell time.
+                bool wasPlaying = _timer.IsEnabled;
+                _playbackClock.Reset();
+                _anchorPositionSeconds = ClampPosition(newValue);
+                UpdateWholeSecond(_anchorPositionSeconds);
+                ConfigurePlaybackAnchor();
+
+                if (wasPlaying &&
+                    _anchorPositionSeconds < DurationSeconds - PositionEpsilon)
+                {
+                    _playbackClock.Start();
+                }
+
+                if (CurrentSecond != oldCurrentSecond)
+                    PositionChanged?.Invoke(this, CurrentSecond);
+            }
         }
 
         public void SetScreenChangeDelay(int seconds)
@@ -326,7 +348,36 @@ namespace SzMVC.Models
             if (!_timer.IsEnabled)
                 return;
 
-            double currentPosition = GetCurrentPositionSeconds();
+            double currentPosition;
+
+            if (IsFastMode)
+            {
+                // DispatcherTimer callbacks can arrive one or several screen
+                // intervals late. A stopwatch-derived position would then jump
+                // across unseen pages. Advance only when the anchor still belongs
+                // to the displayed page. If an asynchronous render has not yet
+                // confirmed the next page through SetWindowStart, remain on the
+                // same boundary instead of advancing again.
+                double displayedWindowStart = Math.Max(0.0, WindowStartSecond);
+                double displayedWindowEnd = Math.Min(
+                    DurationSeconds,
+                    displayedWindowStart + Math.Max(1, StepSeconds));
+                bool anchorIsInDisplayedWindow =
+                    _anchorPositionSeconds >= displayedWindowStart - PositionEpsilon &&
+                    _anchorPositionSeconds < displayedWindowEnd - PositionEpsilon;
+
+                currentPosition = anchorIsInDisplayedWindow
+                    ? displayedWindowEnd
+                    : ClampPosition(_anchorPositionSeconds);
+
+                _anchorPositionSeconds = currentPosition;
+                _playbackClock.Restart();
+            }
+            else
+            {
+                currentPosition = GetCurrentPositionSeconds();
+            }
+
             UpdateWholeSecond(currentPosition);
 
             bool reachedEnd =
@@ -341,8 +392,8 @@ namespace SzMVC.Models
             }
             else
             {
-                // Only schedule the next notification. The stopwatch and anchor
-                // deliberately continue running across ordinary ticks.
+                // In normal mode the original stopwatch anchor keeps running. In
+                // fast mode the anchor was reset above to this single page turn.
                 ConfigureNextTimerNotification(currentPosition);
             }
 
@@ -492,9 +543,10 @@ namespace SzMVC.Models
                 }
                 else
                 {
-                    // The displayed window can briefly lag the monotonic clock
-                    // while its redraw is being handled. Keep advancing from the
-                    // real position until SetWindowStart realigns the boundary.
+                    // The displayed window can briefly lag while its asynchronous
+                    // render is being handled. Keep notifying at one-page
+                    // intervals; OnTick caps every notification to the one next
+                    // displayed-page boundary until SetWindowStart confirms it.
                     nextPosition = Math.Min(
                         DurationSeconds,
                         position + StepSeconds);

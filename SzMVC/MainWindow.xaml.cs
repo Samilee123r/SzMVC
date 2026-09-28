@@ -9,26 +9,27 @@
 /// the underlying services and view models.
 /// </summary>
 
-using System;
 using System.ComponentModel;
 using System.IO;
-using System.Linq;
-using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Threading;
-using WpfControls = global::System.Windows.Controls;
-using WpfInput = global::System.Windows.Input;
-using WpfHorizontalAlignment = global::System.Windows.HorizontalAlignment;
-using WpfApplication = global::System.Windows.Application;
-using Debug = global::System.Diagnostics.Debug;
-using WpfMessageBox = global::System.Windows.MessageBox;
-using WpfMessageBoxResult = global::System.Windows.MessageBoxResult;
-using WpfMessageBoxButton = global::System.Windows.MessageBoxButton;
-using WpfMessageBoxImage = global::System.Windows.MessageBoxImage;
 using SzMVC.Models;
 using SzMVC.ViewModels;
-using WinFormsScreen = global::System.Windows.Forms.Screen;
+using Debug = global::System.Diagnostics.Debug;
+using HwndSource = global::System.Windows.Interop.HwndSource;
+using HwndSourceHook = global::System.Windows.Interop.HwndSourceHook;
 using WindowInteropHelper = global::System.Windows.Interop.WindowInteropHelper;
+using WinFormsScreen = global::System.Windows.Forms.Screen;
+using WpfApplication = global::System.Windows.Application;
+using WpfControls = global::System.Windows.Controls;
+using WpfHorizontalAlignment = global::System.Windows.HorizontalAlignment;
+using WpfInput = global::System.Windows.Input;
+using WpfMessageBox = global::System.Windows.MessageBox;
+using WpfMessageBoxButton = global::System.Windows.MessageBoxButton;
+using WpfMessageBoxImage = global::System.Windows.MessageBoxImage;
+using WpfMessageBoxResult = global::System.Windows.MessageBoxResult;
 
 namespace SzMVC
 {
@@ -49,6 +50,7 @@ namespace SzMVC
         private bool startupCompletionStarted;
         private bool startupIsClosing;
         private bool reviewCompletionErrorShown;
+        private string secondaryReviewerInitials = string.Empty;
         private Window? hotkeyHelpWindow;
         private MainWindowViewModel.SavedSeizureReviewRow[] selectedSavedSeizureRows =
             Array.Empty<MainWindowViewModel.SavedSeizureReviewRow>();
@@ -94,12 +96,21 @@ namespace SzMVC
             public ReviewSessionState State { get; }
             public bool ShouldResume { get; }
             public bool IsCompletedFromSettings { get; }
+            public bool IsSecondaryReview { get; }
+            public string ReviewerInitials { get; }
 
-            public ReviewStartupChoice(ReviewSessionState state, bool shouldResume, bool isCompletedFromSettings)
+            public ReviewStartupChoice(
+                ReviewSessionState state,
+                bool shouldResume,
+                bool isCompletedFromSettings,
+                bool isSecondaryReview = false,
+                string reviewerInitials = "")
             {
                 State = state;
                 ShouldResume = shouldResume;
                 IsCompletedFromSettings = isCompletedFromSettings;
+                IsSecondaryReview = isSecondaryReview;
+                ReviewerInitials = reviewerInitials ?? string.Empty;
             }
         }
 
@@ -151,6 +162,7 @@ namespace SzMVC
             ShowActivated = false;
             Closing += OnMainWindowClosing;
             Closed += OnMainWindowClosed;
+            PreviewKeyDown += MainWindow_PreviewKeyDown;
         }
 
         private void InitializeWorkspace(
@@ -227,6 +239,7 @@ namespace SzMVC
                 // EEG ViewModel owns the signal screen, file reading, and paging.
                 videoVm.FastDetectionRequested += vm.EnterFastDetectionMode;
                 videoVm.ScreenSwapRequested += OnScreenSwapRequested;
+                videoVm.ThemeChanged += ApplyTheme;
 
                 loading.Report("Loading the selected recording...", 20);
                 vm.Initialize(acqPath, loading.Report);
@@ -259,6 +272,7 @@ namespace SzMVC
                     TaskCreationOptions.RunContinuationsAsynchronously);
                 createdVideoWindow.ContentRendered += OnStartupVideoWindowContentRendered;
                 createdVideoWindow.Closed += OnStartupVideoWindowClosed;
+                createdVideoWindow.PreviewKeyDown += MainWindow_PreviewKeyDown;
 
                 ApplyApplicationScreenLayout();
                 createdVideoWindow.Show();
@@ -591,7 +605,14 @@ namespace SzMVC
                 return;
             }
 
-            ShowReviewStartupDialogOnce();
+            if (!ShowReviewStartupDialogOnce())
+            {
+                // The reviewer closed the File Review Status dialog instead of
+                // choosing how to open the recording. Close the whole program.
+                Close();
+                return;
+            }
+
             StartVideoTimelineAudit();
         }
 
@@ -630,15 +651,19 @@ namespace SzMVC
             }
         }
 
-        private void ShowReviewStartupDialogOnce()
+        /// <summary>
+        /// Shows the File Review Status dialog once. Returns false when the reviewer
+        /// closed it with X or Alt+F4, in which case the program closes.
+        /// </summary>
+        private bool ShowReviewStartupDialogOnce()
         {
             if (reviewStartupDialogShown)
-                return;
+                return true;
 
             reviewStartupDialogShown = true;
 
             if (reviewSessionService == null || mainViewModel == null)
-                return;
+                return true;
 
             ReviewSessionState? preloadedState = startupReviewSessionState;
             startupReviewSessionState = null;
@@ -654,17 +679,48 @@ namespace SzMVC
                 startupReviewSessionWarning = string.Empty;
             }
 
-            ReviewStartupChoice choice = ShowReviewStartupDialog(
+            ReviewStartupChoice? choice = ShowReviewStartupDialog(
                 reviewSessionService,
                 mainViewModel.RecordingDurationSeconds,
                 preloadedState);
 
+            if (choice == null)
+                return false;
+
+            if (choice.IsSecondaryReview)
+            {
+                // The primary reviewer remains the reviewer stored in the settings file.
+                // The secondary reviewer exists only for this in-memory review session.
+                currentReviewerInitials = choice.State.Initials;
+                secondaryReviewerInitials = choice.ReviewerInitials;
+
+                mainViewModel.BeginSecondaryReview(
+                    secondaryReviewerInitials,
+                    choice.State.Initials);
+
+                // Secondary review must behave like a complete review regardless of the
+                // Reviewing checkbox saved by the first reviewer.
+                mainViewModel.SetReviewProgressEnabled(true);
+                mainViewModel.SetReviewCompletionStatus(false);
+                mainViewModel.SliderValue = 0;
+
+                return true;
+            }
+
+            secondaryReviewerInitials = string.Empty;
             currentReviewerInitials = choice.State.Initials;
+
             mainViewModel.SetReviewProgressEnabled(choice.State.IsReviewing);
+
+            // Normal review with Reviewing checked: create the Seizure folder and
+            // the empty summary file now, before any seizure is marked.
+            if (choice.State.IsReviewing)
+                EnsureSeizureFileForReview();
 
             // The completion checkbox is based only on the saved Complete value.
             // Choosing Start From Beginning changes the timeline position only.
-            mainViewModel.SetReviewCompletionStatus(choice.IsCompletedFromSettings || choice.State.IsCompleted);
+            mainViewModel.SetReviewCompletionStatus(
+                choice.IsCompletedFromSettings || choice.State.IsCompleted);
 
             if (choice.ShouldResume)
             {
@@ -674,9 +730,11 @@ namespace SzMVC
             {
                 mainViewModel.SliderValue = 0;
             }
+
+            return true;
         }
 
-        private ReviewStartupChoice ShowReviewStartupDialog(
+        private ReviewStartupChoice? ShowReviewStartupDialog(
             ReviewSessionService sessionService,
             int durationSeconds,
             ReviewSessionState? preloadedState = null)
@@ -703,6 +761,8 @@ namespace SzMVC
             ReviewSessionState savedState = previousState;
             bool shouldResume = true;
             bool isCompletedFromSettings = previousState.IsCompleted;
+            bool isSecondaryReview = false;
+            string reviewerInitials = string.Empty;
 
             global::System.Windows.Media.SolidColorBrush MakeBrush(byte red, byte green, byte blue)
             {
@@ -1023,6 +1083,7 @@ namespace SzMVC
                 FontFamily = new global::System.Windows.Media.FontFamily("Segoe UI"),
                 Foreground = primaryText,
                 UseLayoutRounding = true,
+                Topmost = true,
                 SnapsToDevicePixels = true
             };
 
@@ -1173,7 +1234,7 @@ namespace SzMVC
                 global::System.Windows.Media.Brushes.Transparent);
             closeButton.Height = 30;
             closeButton.Padding = new Thickness(0);
-            closeButton.ToolTip = "Close";
+            closeButton.ToolTip = "Close SzMVC";
             closeButton.Click += (_, __) => dialog.Close();
             WpfControls.Grid.SetColumn(closeButton, 3);
             headerLayout.Children.Add(closeButton);
@@ -1364,6 +1425,39 @@ namespace SzMVC
             WpfControls.Grid.SetColumn(settingsVerifiedText, 1);
             settingsHeader.Children.Add(settingsVerifiedText);
 
+            // A read-only text box, rather than a TextBlock, so the path can be
+            // selected and copied. The first click selects the whole path; after
+            // that, clicking and dragging selects part of it as usual. Ctrl+C and
+            // the right-click Copy item both work.
+            var settingsPathText = new WpfControls.TextBox
+            {
+                Text = previousState.SettingsPath,
+                IsReadOnly = true,
+                IsReadOnlyCaretVisible = false,
+                FontFamily = new global::System.Windows.Media.FontFamily("Consolas"),
+                FontSize = 11,
+                Foreground = MakeBrush(203, 213, 225),
+                Background = global::System.Windows.Media.Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(0),
+                SelectionBrush = accent,
+                TextWrapping = TextWrapping.NoWrap,
+                HorizontalScrollBarVisibility = WpfControls.ScrollBarVisibility.Hidden,
+                VerticalScrollBarVisibility = WpfControls.ScrollBarVisibility.Disabled,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                ToolTip = previousState.SettingsPath
+            };
+
+            settingsPathText.PreviewMouseLeftButtonDown += (_, e) =>
+            {
+                if (settingsPathText.IsKeyboardFocusWithin)
+                    return;
+
+                settingsPathText.Focus();
+                settingsPathText.SelectAll();
+                e.Handled = true;
+            };
+
             var settingsPathBorder = new WpfControls.Border
             {
                 Height = 44,
@@ -1372,16 +1466,7 @@ namespace SzMVC
                 BorderBrush = border,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(8),
-                Child = new WpfControls.TextBlock
-                {
-                    Text = previousState.SettingsPath,
-                    FontFamily = new global::System.Windows.Media.FontFamily("Consolas"),
-                    FontSize = 11,
-                    Foreground = MakeBrush(203, 213, 225),
-                    TextTrimming = TextTrimming.CharacterEllipsis,
-                    ToolTip = previousState.SettingsPath,
-                    VerticalAlignment = VerticalAlignment.Center
-                }
+                Child = settingsPathText
             };
             WpfControls.Grid.SetRow(settingsPathBorder, 2);
             settingsArea.Children.Add(settingsPathBorder);
@@ -1520,13 +1605,15 @@ namespace SzMVC
             };
 
             var initialsInputGrid = new WpfControls.Grid();
+
             initialsInputGrid.Children.Add(initialsTextBox);
 
             var initialsPlaceholder = new WpfControls.TextBlock
             {
                 Text = "INITIALS",
                 Margin = new Thickness(12, 0, 0, 0),
-                FontFamily = new global::System.Windows.Media.FontFamily("Consolas"),
+                FontFamily =
+                    new global::System.Windows.Media.FontFamily("Consolas"),
                 FontSize = 13,
                 FontWeight = FontWeights.Bold,
                 Foreground = mutedText,
@@ -1536,14 +1623,12 @@ namespace SzMVC
                     : Visibility.Collapsed,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            initialsTextBox.TextChanged += (_, __) =>
-            {
-                initialsPlaceholder.Visibility = string.IsNullOrEmpty(initialsTextBox.Text)
-                    ? Visibility.Visible
-                    : Visibility.Collapsed;
-            };
+
             initialsInputGrid.Children.Add(initialsPlaceholder);
 
+            // IMPORTANT:
+            // Declare the Border BEFORE the TextChanged handler.
+            // The handler below references this variable.
             var initialsInputBorder = new WpfControls.Border
             {
                 Width = 133,
@@ -1554,8 +1639,28 @@ namespace SzMVC
                 CornerRadius = new CornerRadius(7),
                 Child = initialsInputGrid
             };
+
+            // Reset the warning appearance whenever the user types.
+            initialsTextBox.TextChanged += (_, __) =>
+            {
+                initialsPlaceholder.Visibility =
+                    string.IsNullOrEmpty(initialsTextBox.Text)
+                        ? Visibility.Visible
+                        : Visibility.Collapsed;
+
+                initialsInputBorder.BorderBrush =
+                    MakeBrush(168, 179, 194);
+
+                initialsInputBorder.BorderThickness =
+                    new Thickness(1);
+            };
+
             initialsPanel.Children.Add(initialsInputBorder);
-            WpfControls.Grid.SetColumn(initialsPanel, 0);
+
+            WpfControls.Grid.SetColumn(
+                initialsPanel,
+                0);
+
             footerGrid.Children.Add(initialsPanel);
 
             WpfControls.CheckBox reviewingCheckBox = new WpfControls.CheckBox
@@ -1583,6 +1688,17 @@ namespace SzMVC
             WpfControls.Grid.SetColumn(buttonPanel, 4);
             footerGrid.Children.Add(buttonPanel);
 
+            WpfControls.Button secondaryReviewButton = CreateDialogButton(
+    "Secondary Review",
+    142,
+    neutralBackground,
+    secondaryButtonHover,
+    secondaryButtonPressed,
+    MakeBrush(203, 213, 225),
+    neutralBorder);
+
+            secondaryReviewButton.Margin = new Thickness(0, 0, 12, 0);
+
             WpfControls.Button startFromBeginningButton = CreateDialogButton(
                 "Start From Beginning",
                 164,
@@ -1593,8 +1709,116 @@ namespace SzMVC
                 neutralBorder);
             startFromBeginningButton.Margin = new Thickness(0, 0, 12, 0);
 
+            string NormalizeReviewerInitials(string value)
+            {
+                return (value ?? string.Empty)
+                    .Trim()
+                    .ToUpperInvariant();
+            }
+
+            void ShakeInitialsBox()
+            {
+                initialsTextBox.Focus();
+                initialsTextBox.SelectAll();
+
+                initialsInputBorder.BorderBrush = warning;
+                initialsInputBorder.BorderThickness = new Thickness(2);
+
+                TranslateTransform shakeTransform =
+                    new TranslateTransform();
+
+                initialsInputBorder.RenderTransform = shakeTransform;
+
+                var animation = new DoubleAnimationUsingKeyFrames
+                {
+                    Duration = new Duration(TimeSpan.FromMilliseconds(420))
+                };
+
+                animation.KeyFrames.Add(
+                    new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+
+                animation.KeyFrames.Add(
+                    new LinearDoubleKeyFrame(-7, KeyTime.FromTimeSpan(
+                        TimeSpan.FromMilliseconds(60))));
+
+                animation.KeyFrames.Add(
+                    new LinearDoubleKeyFrame(7, KeyTime.FromTimeSpan(
+                        TimeSpan.FromMilliseconds(120))));
+
+                animation.KeyFrames.Add(
+                    new LinearDoubleKeyFrame(-5, KeyTime.FromTimeSpan(
+                        TimeSpan.FromMilliseconds(180))));
+
+                animation.KeyFrames.Add(
+                    new LinearDoubleKeyFrame(5, KeyTime.FromTimeSpan(
+                        TimeSpan.FromMilliseconds(240))));
+
+                animation.KeyFrames.Add(
+                    new LinearDoubleKeyFrame(-2, KeyTime.FromTimeSpan(
+                        TimeSpan.FromMilliseconds(300))));
+
+                animation.KeyFrames.Add(
+                    new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(
+                        TimeSpan.FromMilliseconds(420))));
+
+                shakeTransform.BeginAnimation(
+                    TranslateTransform.XProperty,
+                    animation);
+
+                _ = Task.Delay(600).ContinueWith(
+                    _ =>
+                    {
+                        Dispatcher.Invoke(() =>
+                        {
+                            initialsInputBorder.BorderBrush =
+                                MakeBrush(168, 179, 194);
+                            initialsInputBorder.BorderThickness =
+                                new Thickness(1);
+                        });
+                    });
+            }
+
+            secondaryReviewButton.Click += (_, __) =>
+            {
+                string typedInitials =
+                    NormalizeReviewerInitials(initialsTextBox.Text);
+
+                string primaryInitials =
+                    NormalizeReviewerInitials(previousState.Initials);
+
+                // Secondary reviewer must enter initials and they must differ
+                // from the reviewer stored in the settings file.
+                if (string.IsNullOrWhiteSpace(typedInitials) ||
+                    string.Equals(
+                        typedInitials,
+                        primaryInitials,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    ShakeInitialsBox();
+                    return;
+                }
+
+                savedState = previousState;
+
+                shouldResume = false;
+                isSecondaryReview = true;
+                reviewerInitials = typedInitials;
+
+                dialog.DialogResult = true;
+            };
+
             void TryMarkOpened(bool resume)
             {
+                // A review in progress must be attributed to whoever is doing it,
+                // so Reviewing requires typed initials. Without Reviewing, a blank
+                // box still means "keep the saved reviewer".
+                if (reviewingCheckBox.IsChecked == true &&
+                    string.IsNullOrWhiteSpace(initialsTextBox.Text))
+                {
+                    ShakeInitialsBox();
+                    return;
+                }
+
                 try
                 {
                     // A blank box means "keep the saved reviewer", not "erase
@@ -1646,6 +1870,7 @@ namespace SzMVC
                 TryMarkOpened(resume: true);
             };
 
+            buttonPanel.Children.Add(secondaryReviewButton);
             buttonPanel.Children.Add(startFromBeginningButton);
             buttonPanel.Children.Add(resumeButton);
 
@@ -1668,35 +1893,136 @@ namespace SzMVC
 
             dialog.Content = dialogBorder;
 
-            bool accepted = dialog.ShowDialog() == true;
+            // ── Keep this dialog in front until the reviewer chooses ──────────────
+            // ShowDialog disables the EEG and video windows, but clicking a disabled
+            // window normally does nothing visible. Windows reports that click to the
+            // disabled window as WM_SETCURSOR with the HTERROR hit-test code, so
+            // each application window is hooked for the life of the dialog. A click
+            // on any of them, or activating one from the taskbar, brings this
+            // dialog back to the front and jiggles it.
+            const int WmSetCursor = 0x0020;
+            const int WmLButtonDown = 0x0201;
+            const int WmRButtonDown = 0x0204;
+            const int WmMButtonDown = 0x0207;
+            const short HtError = -2;
 
-            if (!accepted)
+            bool dialogIsOpen = true;
+            var blockedSources = new List<HwndSource>();
+            var blockedWindows = new List<Window>();
+
+            void ShakeDialog()
             {
-                try
-                {
-                    savedState = sessionService.MarkOpened(
-                        previousState.Initials,
-                        false,
-                        durationSeconds);
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine($"Could not save review-close settings: {ex}");
-                    savedState = previousState;
+                if (!dialogIsOpen)
+                    return;
 
-                    WpfMessageBox.Show(
-                        this,
-                        "The review settings could not be updated, but the recording " +
-                        $"will remain open.\n\n{ex.Message}",
-                        "Review Settings Warning",
-                        WpfMessageBoxButton.OK,
-                        WpfMessageBoxImage.Warning);
-                }
+                dialog.Activate();
 
-                shouldResume = true;
+                // A fresh transform per shake, so rapid clicks restart cleanly.
+                var shakeTransform = new TranslateTransform();
+                dialogBorder.RenderTransform = shakeTransform;
+
+                var animation = new DoubleAnimationUsingKeyFrames
+                {
+                    Duration = new Duration(TimeSpan.FromMilliseconds(420))
+                };
+
+                animation.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+                animation.KeyFrames.Add(new LinearDoubleKeyFrame(-8, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(60))));
+                animation.KeyFrames.Add(new LinearDoubleKeyFrame(8, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(120))));
+                animation.KeyFrames.Add(new LinearDoubleKeyFrame(-6, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(180))));
+                animation.KeyFrames.Add(new LinearDoubleKeyFrame(6, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(240))));
+                animation.KeyFrames.Add(new LinearDoubleKeyFrame(-3, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(300))));
+                animation.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(420))));
+
+                shakeTransform.BeginAnimation(TranslateTransform.XProperty, animation);
             }
 
-            return new ReviewStartupChoice(savedState, shouldResume, isCompletedFromSettings);
+            IntPtr BlockedWindowHook(
+                IntPtr hwnd,
+                int msg,
+                IntPtr wParam,
+                IntPtr lParam,
+                ref bool handled)
+            {
+                if (msg == WmSetCursor && dialogIsOpen)
+                {
+                    long value = lParam.ToInt64();
+                    short hitTest = unchecked((short)(value & 0xFFFF));
+                    int mouseMessage = (int)((value >> 16) & 0xFFFF);
+
+                    if (hitTest == HtError &&
+                        (mouseMessage == WmLButtonDown ||
+                         mouseMessage == WmRButtonDown ||
+                         mouseMessage == WmMButtonDown))
+                    {
+                        Dispatcher.BeginInvoke(new Action(ShakeDialog));
+                    }
+                }
+
+                return IntPtr.Zero;
+            }
+
+            void OnBlockedWindowActivated(object? sender, EventArgs e)
+            {
+                if (dialogIsOpen)
+                    Dispatcher.BeginInvoke(new Action(ShakeDialog));
+            }
+
+            // Keep single delegate instances so they can be removed exactly.
+            HwndSourceHook blockedWindowHook = BlockedWindowHook;
+            EventHandler blockedWindowActivated = OnBlockedWindowActivated;
+
+            if (WpfApplication.Current != null)
+            {
+                // Includes the EEG window, the video window, and the LibVLC
+                // overlay window that sits on top of the video.
+                foreach (Window window in WpfApplication.Current.Windows)
+                {
+                    if (ReferenceEquals(window, dialog))
+                        continue;
+
+                    if (PresentationSource.FromVisual(window) is HwndSource source)
+                    {
+                        source.AddHook(blockedWindowHook);
+                        blockedSources.Add(source);
+                    }
+
+                    window.Activated += blockedWindowActivated;
+                    blockedWindows.Add(window);
+                }
+            }
+
+            void ReleaseBlockedWindows()
+            {
+                if (!dialogIsOpen)
+                    return;
+
+                dialogIsOpen = false;
+
+                foreach (HwndSource source in blockedSources)
+                    source.RemoveHook(blockedWindowHook);
+
+                foreach (Window window in blockedWindows)
+                    window.Activated -= blockedWindowActivated;
+            }
+
+            // Release before Windows re-enables and re-activates the main window,
+            // so that activation is not mistaken for a bypass attempt.
+            dialog.Closing += (_, e) =>
+            {
+                if (!e.Cancel)
+                    ReleaseBlockedWindows();
+            };
+            dialog.Closed += (_, __) => ReleaseBlockedWindows();
+
+            bool accepted = dialog.ShowDialog() == true;
+
+            // X and Alt+F4 close the dialog without a choice. The caller closes the
+            // program, and the settings file is left unchanged.
+            if (!accepted)
+                return null;
+
+            return new ReviewStartupChoice(savedState, shouldResume, isCompletedFromSettings, isSecondaryReview, reviewerInitials);
         }
 
         private static ReviewSessionState CreateFallbackReviewSessionState(
@@ -1718,34 +2044,79 @@ namespace SzMVC
 
         private void OnReviewCompletionReached(int currentSecond, int durationSeconds)
         {
-            if (reviewSessionService == null || mainViewModel == null)
+            if (reviewSessionService == null ||
+                mainViewModel == null)
+            {
                 return;
+            }
 
             if (!mainViewModel.IsReviewProgressEnabled)
                 return;
 
+            if (mainViewModel.IsSecondaryReview)
+            {
+                try
+                {
+                    string discrepancyPath =
+                        mainViewModel.FinalizeSecondaryReview();
+
+                    reviewCompletionErrorShown = false;
+
+                    Debug.WriteLine(
+                        $"Secondary review discrepancy file created: {discrepancyPath}");
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine(
+                        $"Could not save secondary review discrepancies: {ex}");
+
+                    mainViewModel.SetReviewCompletionStatus(false);
+
+                    if (reviewCompletionErrorShown)
+                        return;
+
+                    reviewCompletionErrorShown = true;
+
+                    WpfMessageBox.Show(
+                        this,
+                        "The secondary review reached the end of the recording, " +
+                        "but the discrepancy file could not be saved.\n\n" +
+                        ex.Message,
+                        "Secondary Review Error",
+                        WpfMessageBoxButton.OK,
+                        WpfMessageBoxImage.Warning);
+                }
+
+                return;
+            }
+
             try
             {
-                ReviewSessionState savedState = reviewSessionService.MarkCompleted(
-                    currentReviewerInitials,
-                    currentSecond,
-                    durationSeconds);
+                ReviewSessionState savedState =
+                    reviewSessionService.MarkCompleted(
+                        currentReviewerInitials,
+                        currentSecond,
+                        durationSeconds);
 
                 currentReviewerInitials = savedState.Initials;
-                mainViewModel.SetReviewCompletionStatus(savedState.IsCompleted);
+
+                mainViewModel.SetReviewCompletionStatus(
+                    savedState.IsCompleted);
+
                 reviewCompletionErrorShown = false;
             }
             catch (Exception ex)
             {
-                Debug.WriteLine($"Could not mark review complete: {ex}");
+                Debug.WriteLine(
+                    $"Could not mark review complete: {ex}");
 
-                // Allow the next timer tick to retry after the file is unlocked.
                 mainViewModel.SetReviewCompletionStatus(false);
 
                 if (reviewCompletionErrorShown)
                     return;
 
                 reviewCompletionErrorShown = true;
+
                 WpfMessageBox.Show(
                     this,
                     "The recording remains open, but review completion could not " +
@@ -1789,7 +2160,10 @@ namespace SzMVC
             hotkeyHelpWindow = null;
 
             if (videoViewModel != null)
+            {
                 videoViewModel.ScreenSwapRequested -= OnScreenSwapRequested;
+                videoViewModel.ThemeChanged -= ApplyTheme;
+            }
 
             if (reviewSessionService == null || mainViewModel == null)
                 return;
@@ -1800,6 +2174,9 @@ namespace SzMVC
                 return;
 
             if (!mainViewModel.IsReviewProgressEnabled)
+                return;
+
+            if (mainViewModel.IsSecondaryReview)
                 return;
 
             try
@@ -2051,6 +2428,71 @@ namespace SzMVC
                 e.Handled = true;
         }
 
+        /// <summary>
+        /// Dark and light values for every theme brush declared in MainWindow.xaml.
+        /// Keep this table and the XAML brush list in sync: a key missing here keeps
+        /// its dark color in light mode.
+        /// </summary>
+        private static readonly (string Key, string Dark, string Light)[] ThemeBrushes =
+        {
+            ("WindowBackgroundBrush",       "#0B0F19", "#FFFFFF"),
+            ("ViewportBackgroundBrush",     "#0C1220", "#FFFFFF"),
+            ("FooterBackgroundBrush",       "#0F1420", "#F3F3F3"),
+            ("PanelBackgroundBrush",        "#131B29", "#F3F3F3"),
+            ("ControlBackgroundBrush",      "#182235", "#FFFFFF"),
+            ("ControlHoverBrush",           "#202E45", "#E5E5E5"),
+            ("ControlPressedBrush",         "#0C89B8", "#D5D5D5"),
+            ("PressedSurfaceBrush",         "#111A29", "#D5D5D5"),
+            ("BorderBrush",                 "#26354B", "#707070"),
+            ("BorderStrongBrush",           "#334A67", "#000000"),
+            ("PrimaryTextBrush",            "#D7E3F4", "#000000"),
+            ("SecondaryTextBrush",          "#8FA4BF", "#222222"),
+            ("MutedTextBrush",              "#64748B", "#666666"),
+            ("CyanBrush",                   "#38BDF8", "#000000"),
+            ("CyanDarkBrush",               "#075985", "#555555"),
+            ("AccentLightBrush",            "#7DD3FC", "#000000"),
+            ("RoseBrush",                   "#F43F5E", "#F43F5E"),
+            ("PopupSurfaceBrush",           "#101827", "#FFFFFF"),
+            ("HeaderSurfaceBrush",          "#101827", "#F3F3F3"),
+            ("InsetSurfaceBrush",           "#101827", "#FFFFFF"),
+            ("TrackBrush",                  "#26354B", "#B8B8B8"),
+            ("ThumbHoverBrush",             "#67E8F9", "#444444"),
+            ("ThumbDragBrush",              "#FFFFFF", "#777777"),
+            ("AccentButtonBackgroundBrush", "#0E7490", "#000000"),
+            ("AccentButtonBorderBrush",     "#22A9D6", "#000000"),
+            ("AccentButtonTextBrush",       "#FFFFFF", "#FFFFFF"),
+            ("CheckedSurfaceBrush",         "#0E4F69", "#D5D5D5"),
+            ("CheckedTextBrush",            "#FFFFFF", "#000000"),
+            ("CheckMarkBrush",              "#FFFFFF", "#FFFFFF"),
+            ("GridSurfaceBrush",            "#0E1522", "#FFFFFF"),
+            ("GridAltRowBrush",             "#121B2A", "#F2F2F2"),
+            ("GridLineBrush",               "#202C3E", "#C8C8C8"),
+            ("GridHeaderBrush",             "#182235", "#E8E8E8"),
+            ("SelectedRowBrush",            "#164E63", "#D5D5D5"),
+            ("SelectedRowTextBrush",        "#FFFFFF", "#000000")
+        };
+
+        /// <summary>
+        /// Applies the Light/Dark Mode choice made on the video screen to the
+        /// signal screen. Replacing each brush updates every DynamicResource use
+        /// on this window, its Saved Seizures popup, and the keyboard shortcuts
+        /// window. The view model flag switches the EEG and fast-detection plots.
+        /// </summary>
+        private void ApplyTheme(bool useLightMode)
+        {
+            foreach ((string key, string dark, string light) in ThemeBrushes)
+            {
+                var color = (global::System.Windows.Media.Color)
+                    global::System.Windows.Media.ColorConverter.ConvertFromString(
+                        useLightMode ? light : dark);
+
+                var brush = new global::System.Windows.Media.SolidColorBrush(color);
+                brush.Freeze();
+                Resources[key] = brush;
+            }
+
+            mainViewModel?.SetLightMode(useLightMode);
+        }
 
         private void HotkeyHelp_Click(object sender, RoutedEventArgs e)
         {
@@ -2063,55 +2505,27 @@ namespace SzMVC
                 return;
             }
 
-            global::System.Windows.Media.SolidColorBrush MakeHelpBrush(
-                byte red,
-                byte green,
-                byte blue)
-            {
-                var brush = new global::System.Windows.Media.SolidColorBrush(
-                    global::System.Windows.Media.Color.FromRgb(red, green, blue));
-                brush.Freeze();
-                return brush;
-            }
-
-            global::System.Windows.Media.SolidColorBrush windowBackground =
-                MakeHelpBrush(8, 17, 31);
-            global::System.Windows.Media.SolidColorBrush headerBackground =
-                MakeHelpBrush(8, 19, 33);
-            global::System.Windows.Media.SolidColorBrush footerBackground =
-                MakeHelpBrush(6, 13, 23);
-            global::System.Windows.Media.SolidColorBrush panelBackground =
-                MakeHelpBrush(13, 26, 44);
-            global::System.Windows.Media.SolidColorBrush border =
-                MakeHelpBrush(31, 56, 84);
-            global::System.Windows.Media.SolidColorBrush primaryText =
-                MakeHelpBrush(248, 250, 252);
-            global::System.Windows.Media.SolidColorBrush secondaryText =
-                MakeHelpBrush(148, 163, 184);
-            global::System.Windows.Media.SolidColorBrush accent =
-                MakeHelpBrush(34, 211, 238);
-            global::System.Windows.Media.SolidColorBrush buttonBackground =
-                MakeHelpBrush(8, 145, 178);
-            global::System.Windows.Media.SolidColorBrush neutralBackground =
-                MakeHelpBrush(23, 35, 55);
-
             Window dialog = new Window
             {
                 Title = "Hotkey Help",
                 Width = 570,
-                Height = 500,
+                SizeToContent = SizeToContent.Height,
                 ResizeMode = ResizeMode.NoResize,
                 WindowStartupLocation = WindowStartupLocation.CenterOwner,
                 Owner = this,
                 WindowStyle = WindowStyle.None,
                 AllowsTransparency = true,
                 Background = global::System.Windows.Media.Brushes.Transparent,
-                Foreground = primaryText,
                 FontFamily = new global::System.Windows.Media.FontFamily("Segoe UI"),
                 ShowInTaskbar = false,
                 UseLayoutRounding = true,
                 SnapsToDevicePixels = true
             };
+
+            // Share this window's theme brushes and button styles. Without this
+            // the dialog cannot resolve the DynamicResource colors the styles use.
+            dialog.Resources.MergedDictionaries.Add(Resources);
+            dialog.SetResourceReference(Window.ForegroundProperty, "PrimaryTextBrush");
 
             var root = new WpfControls.Grid();
             root.RowDefinitions.Add(new WpfControls.RowDefinition
@@ -2120,17 +2534,11 @@ namespace SzMVC
             });
             root.RowDefinitions.Add(new WpfControls.RowDefinition
             {
-                Height = new GridLength(1, GridUnitType.Star)
-            });
-            root.RowDefinitions.Add(new WpfControls.RowDefinition
-            {
-                Height = new GridLength(64)
+                Height = GridLength.Auto
             });
 
-            var header = new WpfControls.Grid
-            {
-                Background = headerBackground
-            };
+            var header = new WpfControls.Grid();
+            header.SetResourceReference(WpfControls.Panel.BackgroundProperty, "WindowBackgroundBrush");
             header.ColumnDefinitions.Add(new WpfControls.ColumnDefinition
             {
                 Width = new GridLength(1, GridUnitType.Star)
@@ -2156,44 +2564,38 @@ namespace SzMVC
             WpfControls.Grid.SetRow(header, 0);
             root.Children.Add(header);
 
-            var headerText = new WpfControls.StackPanel
-            {
-                Margin = new Thickness(20, 0, 0, 0),
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            headerText.Children.Add(new WpfControls.TextBlock
+            var titleText = new WpfControls.TextBlock
             {
                 Text = "KEYBOARD SHORTCUTS",
+                Margin = new Thickness(20, 0, 0, 0),
                 FontSize = 16,
                 FontWeight = FontWeights.Bold,
-                Foreground = primaryText
-            });
-            headerText.Children.Add(new WpfControls.TextBlock
-            {
-                Text = "Normal, paused, and fast playback controls",
-                Margin = new Thickness(0, 3, 0, 0),
-                FontSize = 11,
-                Foreground = secondaryText
-            });
-            header.Children.Add(headerText);
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            titleText.SetResourceReference(WpfControls.TextBlock.ForegroundProperty, "PrimaryTextBrush");
+            header.Children.Add(titleText);
 
+            // The X is the only close button. It uses the same accent style the
+            // old Close button had: blue with white text in dark mode, and black
+            // with white text in light mode.
             WpfControls.Button headerCloseButton = new WpfControls.Button
             {
                 Content = "✕",
                 Width = 38,
                 Height = 32,
                 Margin = new Thickness(0, 0, 14, 0),
-                Background = neutralBackground,
-                Foreground = secondaryText,
-                BorderBrush = border,
-                BorderThickness = new Thickness(1),
-                Style = (Style)FindResource("DarkButtonStyle"),
-                Cursor = WpfInput.Cursors.Hand
+                Padding = new Thickness(0),
+                FontSize = 13,
+                Style = (Style)FindResource("AccentButtonStyle"),
+                ToolTip = "Close",
+                VerticalAlignment = VerticalAlignment.Center
             };
             headerCloseButton.Click += (_, __) => dialog.Close();
             WpfControls.Grid.SetColumn(headerCloseButton, 1);
             header.Children.Add(headerCloseButton);
 
+            // The bottom margin is smaller because the last card already has a
+            // 12-pixel bottom margin of its own.
             WpfControls.StackPanel content = new WpfControls.StackPanel
             {
                 Margin = new Thickness(20, 18, 20, 6)
@@ -2213,55 +2615,15 @@ namespace SzMVC
                 "Up Arrow     - Return to normal time\n" +
                 "Down Arrow   - Play or pause"));
 
-            content.Children.Add(new WpfControls.TextBlock
+            var contentBorder = new WpfControls.Border
             {
-                Text = "The main EEG window must be active for these shortcuts to work.",
-                TextWrapping = TextWrapping.Wrap,
-                FontStyle = FontStyles.Italic,
-                Foreground = secondaryText,
-                Margin = new Thickness(2, 1, 0, 0)
-            });
-
-            var contentScroller = new WpfControls.ScrollViewer
-            {
-                Background = panelBackground,
-                VerticalScrollBarVisibility = WpfControls.ScrollBarVisibility.Auto,
-                Content = content
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Child = content
             };
-            WpfControls.Grid.SetRow(contentScroller, 1);
-            root.Children.Add(contentScroller);
-
-            var footer = new WpfControls.Border
-            {
-                Background = footerBackground,
-                BorderBrush = border,
-                BorderThickness = new Thickness(0, 1, 0, 0)
-            };
-            WpfControls.Grid.SetRow(footer, 2);
-            root.Children.Add(footer);
-
-            WpfControls.Button closeButton = new WpfControls.Button
-            {
-                Content = "Close",
-                Width = 92,
-                Height = 36,
-                Margin = new Thickness(0, 0, 18, 0),
-                Padding = new Thickness(14, 0, 14, 0),
-                Background = buttonBackground,
-                Foreground = global::System.Windows.Media.Brushes.White,
-                BorderBrush = accent,
-                BorderThickness = new Thickness(1),
-                Style = (Style)FindResource("AccentButtonStyle"),
-                FontWeight = FontWeights.SemiBold,
-                Cursor = WpfInput.Cursors.Hand,
-                IsDefault = true,
-                IsCancel = false,
-                HorizontalAlignment = WpfHorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-
-            closeButton.Click += (_, __) => dialog.Close();
-            footer.Child = closeButton;
+            contentBorder.SetResourceReference(WpfControls.Border.BackgroundProperty, "PanelBackgroundBrush");
+            contentBorder.SetResourceReference(WpfControls.Border.BorderBrushProperty, "BorderBrush");
+            WpfControls.Grid.SetRow(contentBorder, 1);
+            root.Children.Add(contentBorder);
 
             dialog.PreviewKeyDown += (_, e) =>
             {
@@ -2269,11 +2631,9 @@ namespace SzMVC
                     dialog.Close();
             };
 
-            dialog.Content = new WpfControls.Border
+            var outerBorder = new WpfControls.Border
             {
                 Margin = new Thickness(8),
-                Background = windowBackground,
-                BorderBrush = border,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(13),
                 Child = root,
@@ -2285,6 +2645,9 @@ namespace SzMVC
                     Opacity = 0.8
                 }
             };
+            outerBorder.SetResourceReference(WpfControls.Border.BackgroundProperty, "WindowBackgroundBrush");
+            outerBorder.SetResourceReference(WpfControls.Border.BorderBrushProperty, "BorderStrongBrush");
+            dialog.Content = outerBorder;
 
             hotkeyHelpWindow = dialog;
 
@@ -2300,41 +2663,40 @@ namespace SzMVC
 
         private static WpfControls.Border CreateHelpSection(string title, string body)
         {
-            WpfControls.StackPanel panel = new WpfControls.StackPanel();
-
-            panel.Children.Add(new WpfControls.TextBlock
+            var titleText = new WpfControls.TextBlock
             {
                 Text = title,
                 FontSize = 15,
                 FontWeight = FontWeights.Bold,
-                Foreground = new global::System.Windows.Media.SolidColorBrush(
-                    global::System.Windows.Media.Color.FromRgb(248, 250, 252)),
                 Margin = new Thickness(0, 0, 0, 6)
-            });
+            };
+            titleText.SetResourceReference(WpfControls.TextBlock.ForegroundProperty, "PrimaryTextBrush");
 
-            panel.Children.Add(new WpfControls.TextBlock
+            var bodyText = new WpfControls.TextBlock
             {
                 Text = body,
                 FontFamily = new global::System.Windows.Media.FontFamily("Consolas"),
                 FontSize = 13,
-                Foreground = new global::System.Windows.Media.SolidColorBrush(
-                    global::System.Windows.Media.Color.FromRgb(203, 213, 225)),
                 TextWrapping = TextWrapping.Wrap,
                 LineHeight = 21
-            });
+            };
+            bodyText.SetResourceReference(WpfControls.TextBlock.ForegroundProperty, "PrimaryTextBrush");
 
-            return new WpfControls.Border
+            WpfControls.StackPanel panel = new WpfControls.StackPanel();
+            panel.Children.Add(titleText);
+            panel.Children.Add(bodyText);
+
+            var section = new WpfControls.Border
             {
-                BorderBrush = new global::System.Windows.Media.SolidColorBrush(
-                    global::System.Windows.Media.Color.FromRgb(31, 56, 84)),
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(8),
-                Background = new global::System.Windows.Media.SolidColorBrush(
-                    global::System.Windows.Media.Color.FromRgb(12, 24, 41)),
                 Padding = new Thickness(14, 11, 14, 11),
                 Margin = new Thickness(0, 0, 0, 12),
                 Child = panel
             };
+            section.SetResourceReference(WpfControls.Border.BackgroundProperty, "InsetSurfaceBrush");
+            section.SetResourceReference(WpfControls.Border.BorderBrushProperty, "BorderBrush");
+            return section;
         }
 
         private static string EmptyText(string value)
@@ -2504,27 +2866,27 @@ namespace SzMVC
                 };
             }
 
+            // The bubble colors live inside the template (not as local values on
+            // each RadioButton). Local values outrank template triggers in WPF,
+            // which is why the selected bubble previously never changed color.
             WpfControls.ControlTemplate CreateChoiceTemplate()
             {
-                var borderFactory = new FrameworkElementFactory(typeof(WpfControls.Border));
-                borderFactory.SetValue(
-                    WpfControls.Border.BackgroundProperty,
-                    new TemplateBindingExtension(WpfControls.Control.BackgroundProperty));
-                borderFactory.SetValue(
-                    WpfControls.Border.BorderBrushProperty,
-                    new TemplateBindingExtension(WpfControls.Control.BorderBrushProperty));
-                borderFactory.SetValue(
-                    WpfControls.Border.BorderThicknessProperty,
-                    new TemplateBindingExtension(WpfControls.Control.BorderThicknessProperty));
-                borderFactory.SetValue(
-                    WpfControls.Border.CornerRadiusProperty,
-                    new CornerRadius(15));
+                var borderFactory = new FrameworkElementFactory(typeof(WpfControls.Border))
+                {
+                    Name = "BubbleBorder"
+                };
+                borderFactory.SetValue(WpfControls.Border.BackgroundProperty, neutralBackground);
+                borderFactory.SetValue(WpfControls.Border.BorderBrushProperty, border);
+                borderFactory.SetValue(WpfControls.Border.BorderThicknessProperty, new Thickness(1));
+                borderFactory.SetValue(WpfControls.Border.CornerRadiusProperty, new CornerRadius(15));
                 borderFactory.SetValue(
                     WpfControls.Border.PaddingProperty,
                     new TemplateBindingExtension(WpfControls.Control.PaddingProperty));
 
-                var contentFactory = new FrameworkElementFactory(
-                    typeof(WpfControls.ContentPresenter));
+                var contentFactory = new FrameworkElementFactory(typeof(WpfControls.ContentPresenter))
+                {
+                    Name = "BubbleContent"
+                };
                 contentFactory.SetValue(
                     WpfControls.ContentPresenter.HorizontalAlignmentProperty,
                     WpfHorizontalAlignment.Center);
@@ -2534,6 +2896,7 @@ namespace SzMVC
                 contentFactory.SetValue(
                     WpfControls.ContentPresenter.ContentSourceProperty,
                     "Content");
+                contentFactory.SetValue(global::System.Windows.Documents.TextElement.ForegroundProperty, primaryText);
                 borderFactory.AppendChild(contentFactory);
 
                 var template = new WpfControls.ControlTemplate(typeof(WpfControls.RadioButton))
@@ -2547,25 +2910,40 @@ namespace SzMVC
                     Value = true
                 };
                 hoverTrigger.Setters.Add(new Setter(
-                    WpfControls.RadioButton.BackgroundProperty,
-                    neutralHover));
+                    WpfControls.Border.BackgroundProperty, neutralHover, "BubbleBorder"));
+                hoverTrigger.Setters.Add(new Setter(
+                    WpfControls.Border.BorderBrushProperty, accentBorder, "BubbleBorder"));
                 template.Triggers.Add(hoverTrigger);
 
+                // Added after hover so a selected bubble stays highlighted while
+                // the mouse is over it.
                 var checkedTrigger = new Trigger
                 {
                     Property = WpfControls.RadioButton.IsCheckedProperty,
                     Value = true
                 };
                 checkedTrigger.Setters.Add(new Setter(
-                    WpfControls.RadioButton.BackgroundProperty,
-                    accentBackground));
+                    WpfControls.Border.BackgroundProperty, primaryButton, "BubbleBorder"));
                 checkedTrigger.Setters.Add(new Setter(
-                    WpfControls.RadioButton.BorderBrushProperty,
-                    accent));
+                    WpfControls.Border.BorderBrushProperty, accent, "BubbleBorder"));
                 checkedTrigger.Setters.Add(new Setter(
-                    WpfControls.RadioButton.ForegroundProperty,
-                    accent));
+                    WpfControls.Border.BorderThicknessProperty, new Thickness(2), "BubbleBorder"));
+                checkedTrigger.Setters.Add(new Setter(
+                    global::System.Windows.Documents.TextElement.ForegroundProperty,
+                    global::System.Windows.Media.Brushes.White,
+                    "BubbleContent"));
+                checkedTrigger.Setters.Add(new Setter(
+                    global::System.Windows.Documents.TextElement.FontWeightProperty, FontWeights.Bold, "BubbleContent"));
                 template.Triggers.Add(checkedTrigger);
+
+                var focusTrigger = new Trigger
+                {
+                    Property = WpfControls.RadioButton.IsKeyboardFocusedProperty,
+                    Value = true
+                };
+                focusTrigger.Setters.Add(new Setter(
+                    WpfControls.Border.BorderBrushProperty, accent, "BubbleBorder"));
+                template.Triggers.Add(focusTrigger);
 
                 return template;
             }
@@ -2574,8 +2952,7 @@ namespace SzMVC
             {
                 Title = "Seizure Details",
                 Width = 560,
-                Height = 520,
-                SizeToContent = SizeToContent.Manual,
+                SizeToContent = SizeToContent.Height,
                 ResizeMode = ResizeMode.NoResize,
                 WindowStyle = WindowStyle.None,
                 AllowsTransparency = true,
@@ -2685,43 +3062,6 @@ namespace SzMVC
 
             content.Children.Add(new WpfControls.TextBlock
             {
-                Text = "SELECTED RANGE",
-                FontSize = 11,
-                FontWeight = FontWeights.Bold,
-                Foreground = secondaryText,
-                Margin = new Thickness(0, 0, 0, 9)
-            });
-
-            string channelText = string.IsNullOrWhiteSpace(selection.ChannelLabel)
-                ? $"Channel {selection.ChannelNumber}"
-                : $"Channel {selection.ChannelNumber} ({selection.ChannelLabel})";
-
-            var selectionSummary = new WpfControls.TextBlock
-            {
-                Text =
-                    $"{channelText}\n" +
-                    $"Start: {selection.StartSecond}s     " +
-                    $"End: {selection.EndSecond}s     " +
-                    $"Duration: {selection.DurationSeconds}s",
-                FontSize = 13,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = primaryText,
-                TextWrapping = TextWrapping.Wrap
-            };
-
-            content.Children.Add(new WpfControls.Border
-            {
-                Background = insetBackground,
-                BorderBrush = accentBorder,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(7),
-                Padding = new Thickness(12, 9, 12, 9),
-                Margin = new Thickness(0, 0, 0, 16),
-                Child = selectionSummary
-            });
-
-            content.Children.Add(new WpfControls.TextBlock
-            {
                 Text = "CLASSIFICATION",
                 FontSize = 11,
                 FontWeight = FontWeights.Bold,
@@ -2768,10 +3108,6 @@ namespace SzMVC
                     MinWidth = seizureType.Length > 3 ? 82 : 46,
                     Padding = new Thickness(12, 0, 12, 0),
                     Margin = new Thickness(0, 0, 8, 7),
-                    Background = neutralBackground,
-                    Foreground = primaryText,
-                    BorderBrush = border,
-                    BorderThickness = new Thickness(1),
                     FontSize = 12,
                     FontWeight = FontWeights.SemiBold,
                     Cursor = WpfInput.Cursors.Hand,
@@ -2880,6 +3216,31 @@ namespace SzMVC
             };
 
             return dialog.ShowDialog() == true ? result : null;
+        }
+
+        private void EnsureSeizureFileForReview()
+        {
+            if (mainViewModel == null)
+                return;
+
+            try
+            {
+                mainViewModel.EnsureSeizureSummaryFileExists();
+            }
+            catch (Exception ex)
+            {
+                // Review continues either way. Saving the first seizure still
+                // creates the file, exactly as before this change.
+                Debug.WriteLine($"Could not create the seizure file at review start: {ex}");
+
+                WpfMessageBox.Show(
+                    this,
+                    "The review has started, but the seizure file could not be created yet. " +
+                    "It will be created when the first seizure is saved.\n\n" + ex.Message,
+                    "Seizure File Warning",
+                    WpfMessageBoxButton.OK,
+                    WpfMessageBoxImage.Warning);
+            }
         }
     }
 }

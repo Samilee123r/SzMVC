@@ -13,56 +13,56 @@
         SnapsToDevicePixels="True"
         UseLayoutRounding="True">
 
-    <Window.Resources>
-        <SolidColorBrush x:Key="SurfaceBrush" Color="#111418"/>
-        <SolidColorBrush x:Key="CardBrush" Color="#15191E"/>
-        <SolidColorBrush x:Key="DimBrush" Color="#0B0E12"/>
-        <SolidColorBrush x:Key="BorderBrush" Color="#1E252E"/>
-        <SolidColorBrush x:Key="CyanBrush" Color="#38BDF8"/>
-        <SolidColorBrush x:Key="LightCyanBrush" Color="#7DD3FC"/>
-        <SolidColorBrush x:Key="PrimaryTextBrush" Color="#F1F5F9"/>
-        <SolidColorBrush x:Key="SecondaryTextBrush" Color="#CBD5E1"/>
-        <SolidColorBrush x:Key="MutedTextBrush" Color="#64748B"/>
+	<Window.Resources>
+		<SolidColorBrush x:Key="SurfaceBrush" Color="#111418"/>
+		<SolidColorBrush x:Key="CardBrush" Color="#15191E"/>
+		<SolidColorBrush x:Key="DimBrush" Color="#0B0E12"/>
+		<SolidColorBrush x:Key="BorderBrush" Color="#1E252E"/>
+		<SolidColorBrush x:Key="CyanBrush" Color="#38BDF8"/>
+		<SolidColorBrush x:Key="LightCyanBrush" Color="#7DD3FC"/>
+		<SolidColorBrush x:Key="PrimaryTextBrush" Color="#F1F5F9"/>
+		<SolidColorBrush x:Key="SecondaryTextBrush" Color="#CBD5E1"/>
+		<SolidColorBrush x:Key="MutedTextBrush" Color="#64748B"/>
 
-        <DrawingBrush x:Key="SignalGridBrush"
+		<DrawingBrush x:Key="SignalGridBrush"
                       Viewport="0,0,20,20"
                       ViewportUnits="Absolute"
                       TileMode="Tile">
-            <DrawingBrush.Drawing>
-                <GeometryDrawing Brush="Transparent">
-                    <GeometryDrawing.Pen>
-                        <Pen Brush="#1538BDF8" Thickness="1"/>
-                    </GeometryDrawing.Pen>
-                    <GeometryDrawing.Geometry>
-                        <GeometryGroup>
-                            <LineGeometry StartPoint="0,0" EndPoint="20,0"/>
-                            <LineGeometry StartPoint="0,0" EndPoint="0,20"/>
-                        </GeometryGroup>
-                    </GeometryDrawing.Geometry>
-                </GeometryDrawing>
-            </DrawingBrush.Drawing>
-        </DrawingBrush>
-    </Window.Resources>
+			<DrawingBrush.Drawing>
+				<GeometryDrawing Brush="Transparent">
+					<GeometryDrawing.Pen>
+						<Pen Brush="#1538BDF8" Thickness="1"/>
+					</GeometryDrawing.Pen>
+					<GeometryDrawing.Geometry>
+						<GeometryGroup>
+							<LineGeometry StartPoint="0,0" EndPoint="20,0"/>
+							<LineGeometry StartPoint="0,0" EndPoint="0,20"/>
+						</GeometryGroup>
+					</GeometryDrawing.Geometry>
+				</GeometryDrawing>
+			</DrawingBrush.Drawing>
+		</DrawingBrush>
+	</Window.Resources>
 
-    <Window.Triggers>
-        <EventTrigger RoutedEvent="FrameworkElement.Loaded">
-            <BeginStoryboard>
-                <Storyboard>
-                    <DoubleAnimation Storyboard.TargetName="HeaderPulse"
+	<Window.Triggers>
+		<EventTrigger RoutedEvent="FrameworkElement.Loaded">
+			<BeginStoryboard>
+				<Storyboard>
+					<DoubleAnimation Storyboard.TargetName="HeaderPulse"
                                      Storyboard.TargetProperty="Opacity"
                                      From="0.2"
                                      To="0.8"
                                      Duration="0:0:0.9"
                                      AutoReverse="True"
                                      RepeatBehavior="Forever"/>
-                    <DoubleAnimation Storyboard.TargetName="HeaderPulseScale"
+					<DoubleAnimation Storyboard.TargetName="HeaderPulseScale"
                                      Storyboard.TargetProperty="ScaleX"
                                      From="0.65"
                                      To="1.5"
                                      Duration="0:0:0.9"
                                      AutoReverse="True"
                                      RepeatBehavior="Forever"/>
-                    <DoubleAnimation Storyboard.TargetName="HeaderPulseScale"
+					<DoubleAnimation Storyboard.TargetName="HeaderPulseScale"
                                      Storyboard.TargetProperty="ScaleY"
                                      From="0.65"
                                      To="1.5"
@@ -70,40 +70,42 @@
                                      AutoReverse="True"
                                      RepeatBehavior="Forever"/>
 
-                    <DoubleAnimation Storyboard.TargetName="TraceOneTranslate"
-                                     Storyboard.TargetProperty="X"
-                                     From="-520"
-                                     To="0"
-                                     Duration="0:0:6.5"
-                                     RepeatBehavior="Forever"/>
-                    <DoubleAnimation Storyboard.TargetName="TraceTwoTranslate"
-                                     Storyboard.TargetProperty="X"
-                                     From="-520"
-                                     To="0"
-                                     Duration="0:0:3.8"
-                                     RepeatBehavior="Forever"/>
-                    <DoubleAnimation Storyboard.TargetName="TraceThreeTranslate"
-                                     Storyboard.TargetProperty="X"
-                                     From="-520"
-                                     To="0"
-                                     Duration="0:0:5.4"
-                                     RepeatBehavior="Forever"/>
+					<DoubleAnimation Storyboard.TargetName="TraceOneTranslate"
+                 Storyboard.TargetProperty="X"
+                 From="0"
+                 To="-520"
+                 Duration="0:0:6.5"
+                 RepeatBehavior="Forever"/>
 
-                    <DoubleAnimation Storyboard.TargetName="SignalGlow"
+					<DoubleAnimation Storyboard.TargetName="TraceTwoTranslate"
+									 Storyboard.TargetProperty="X"
+									 From="0"
+									 To="-520"
+									 Duration="0:0:3.8"
+									 RepeatBehavior="Forever"/>
+
+					<DoubleAnimation Storyboard.TargetName="TraceThreeTranslate"
+									 Storyboard.TargetProperty="X"
+									 From="0"
+									 To="-520"
+									 Duration="0:0:5.4"
+									 RepeatBehavior="Forever"/>
+
+					<DoubleAnimation Storyboard.TargetName="SignalGlow"
                                      Storyboard.TargetProperty="Opacity"
                                      From="0.28"
                                      To="0.7"
                                      Duration="0:0:2"
                                      AutoReverse="True"
                                      RepeatBehavior="Forever"/>
-                    <DoubleAnimation Storyboard.TargetName="SignalGlowScale"
+					<DoubleAnimation Storyboard.TargetName="SignalGlowScale"
                                      Storyboard.TargetProperty="ScaleX"
                                      From="0.97"
                                      To="1.05"
                                      Duration="0:0:2"
                                      AutoReverse="True"
                                      RepeatBehavior="Forever"/>
-                    <DoubleAnimation Storyboard.TargetName="SignalGlowScale"
+					<DoubleAnimation Storyboard.TargetName="SignalGlowScale"
                                      Storyboard.TargetProperty="ScaleY"
                                      From="0.97"
                                      To="1.05"
@@ -111,48 +113,41 @@
                                      AutoReverse="True"
                                      RepeatBehavior="Forever"/>
 
-                    <DoubleAnimation Storyboard.TargetName="RadarRotate"
+					<DoubleAnimation Storyboard.TargetName="RadarRotate"
                                      Storyboard.TargetProperty="Angle"
                                      From="0"
                                      To="360"
                                      Duration="0:0:24"
                                      RepeatBehavior="Forever"/>
-                    <DoubleAnimation Storyboard.TargetName="MouseTranslate"
+					<DoubleAnimation Storyboard.TargetName="MouseTranslate"
                                      Storyboard.TargetProperty="Y"
                                      From="0"
                                      To="-3"
                                      Duration="0:0:1.4"
                                      AutoReverse="True"
                                      RepeatBehavior="Forever"/>
-                    <DoubleAnimation Storyboard.TargetName="TailRotate"
-                                     Storyboard.TargetProperty="Angle"
-                                     From="0"
-                                     To="-4"
-                                     Duration="0:0:1.25"
-                                     AutoReverse="True"
-                                     RepeatBehavior="Forever"/>
-                    <DoubleAnimation Storyboard.TargetName="StatusDot"
+					<DoubleAnimation Storyboard.TargetName="StatusDot"
                                      Storyboard.TargetProperty="Opacity"
                                      From="0.25"
                                      To="1"
                                      Duration="0:0:0.6"
                                      AutoReverse="True"
                                      RepeatBehavior="Forever"/>
-                    <DoubleAnimation Storyboard.TargetName="StatusSpin"
+					<DoubleAnimation Storyboard.TargetName="StatusSpin"
                                      Storyboard.TargetProperty="Angle"
                                      From="0"
                                      To="360"
                                      Duration="0:0:1.2"
                                      RepeatBehavior="Forever"/>
 
-                    <DoubleAnimation Storyboard.TargetName="ThinkingDotOne"
+					<DoubleAnimation Storyboard.TargetName="ThinkingDotOne"
                                      Storyboard.TargetProperty="Opacity"
                                      From="0.25"
                                      To="1"
                                      Duration="0:0:0.6"
                                      AutoReverse="True"
                                      RepeatBehavior="Forever"/>
-                    <DoubleAnimation Storyboard.TargetName="ThinkingDotTwo"
+					<DoubleAnimation Storyboard.TargetName="ThinkingDotTwo"
                                      Storyboard.TargetProperty="Opacity"
                                      From="0.25"
                                      To="1"
@@ -160,7 +155,7 @@
                                      Duration="0:0:0.6"
                                      AutoReverse="True"
                                      RepeatBehavior="Forever"/>
-                    <DoubleAnimation Storyboard.TargetName="ThinkingDotThree"
+					<DoubleAnimation Storyboard.TargetName="ThinkingDotThree"
                                      Storyboard.TargetProperty="Opacity"
                                      From="0.25"
                                      To="1"
@@ -168,69 +163,69 @@
                                      Duration="0:0:0.6"
                                      AutoReverse="True"
                                      RepeatBehavior="Forever"/>
-                </Storyboard>
-            </BeginStoryboard>
-        </EventTrigger>
-    </Window.Triggers>
+				</Storyboard>
+			</BeginStoryboard>
+		</EventTrigger>
+	</Window.Triggers>
 
-    <Grid Margin="20">
-        <Border Background="{StaticResource SurfaceBrush}"
+	<Grid Margin="20">
+		<Border Background="{StaticResource SurfaceBrush}"
                 BorderBrush="#6638BDF8"
                 BorderThickness="1"
                 CornerRadius="22">
-            <Border.Effect>
-                <DropShadowEffect BlurRadius="35"
+			<Border.Effect>
+				<DropShadowEffect BlurRadius="35"
                                   Color="#0EA5E9"
                                   Opacity="0.32"
                                   ShadowDepth="0"/>
-            </Border.Effect>
+			</Border.Effect>
 
-            <Grid ClipToBounds="True">
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="48"/>
-                    <RowDefinition Height="*"/>
-                    <RowDefinition Height="100"/>
-                </Grid.RowDefinitions>
+			<Grid ClipToBounds="True">
+				<Grid.RowDefinitions>
+					<RowDefinition Height="48"/>
+					<RowDefinition Height="*"/>
+					<RowDefinition Height="100"/>
+				</Grid.RowDefinitions>
 
-                <Border Grid.Row="0"
+				<Border Grid.Row="0"
                         Background="#EE15191E"
                         BorderBrush="{StaticResource BorderBrush}"
                         BorderThickness="0,0,0,1"
                         CornerRadius="22,22,0,0">
-                    <Grid Margin="22,0">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
+					<Grid Margin="22,0">
+						<Grid.ColumnDefinitions>
+							<ColumnDefinition Width="Auto"/>
+							<ColumnDefinition Width="*"/>
+							<ColumnDefinition Width="Auto"/>
+						</Grid.ColumnDefinitions>
 
-                        <Grid Grid.Column="0"
+						<Grid Grid.Column="0"
                               Width="15"
                               Height="15"
                               Margin="0,0,10,0"
                               VerticalAlignment="Center">
-                            <Ellipse x:Name="HeaderPulse"
+							<Ellipse x:Name="HeaderPulse"
                                      Fill="{StaticResource CyanBrush}"
                                      RenderTransformOrigin="0.5,0.5">
-                                <Ellipse.RenderTransform>
-                                    <ScaleTransform x:Name="HeaderPulseScale"/>
-                                </Ellipse.RenderTransform>
-                            </Ellipse>
-                            <Ellipse Width="7"
+								<Ellipse.RenderTransform>
+									<ScaleTransform x:Name="HeaderPulseScale"/>
+								</Ellipse.RenderTransform>
+							</Ellipse>
+							<Ellipse Width="7"
                                      Height="7"
                                      Fill="{StaticResource CyanBrush}"
                                      HorizontalAlignment="Center"
                                      VerticalAlignment="Center">
-                                <Ellipse.Effect>
-                                    <DropShadowEffect BlurRadius="8"
+								<Ellipse.Effect>
+									<DropShadowEffect BlurRadius="8"
                                                       Color="#38BDF8"
                                                       Opacity="1"
                                                       ShadowDepth="0"/>
-                                </Ellipse.Effect>
-                            </Ellipse>
-                        </Grid>
+								</Ellipse.Effect>
+							</Ellipse>
+						</Grid>
 
-                        <TextBlock Grid.Column="1"
+						<TextBlock Grid.Column="1"
                                    Text="SEIZURE PLAYBACK"
                                    Foreground="{StaticResource PrimaryTextBrush}"
                                    FontFamily="Consolas"
@@ -238,247 +233,205 @@
                                    FontWeight="Bold"
                                    VerticalAlignment="Center"/>
 
-                        <Border Grid.Column="2"
+						<Border Grid.Column="2"
                                 Padding="9,3"
                                 Background="#B30C364A"
                                 BorderBrush="#6638BDF8"
                                 BorderThickness="1"
                                 CornerRadius="10"
                                 VerticalAlignment="Center">
-                            <TextBlock Text="V1.1.1"
+							<TextBlock Text="V1.1.1"
                                        Foreground="{StaticResource LightCyanBrush}"
                                        FontFamily="Consolas"
                                        FontSize="9"
                                        FontWeight="Bold"/>
-                        </Border>
-                    </Grid>
-                </Border>
+						</Border>
+					</Grid>
+				</Border>
 
-                <Grid Grid.Row="1"
+				<Grid Grid.Row="1"
                       Background="#0A0D11"
                       ClipToBounds="True">
-                    <Rectangle Fill="{StaticResource SignalGridBrush}"
+					<Rectangle Fill="{StaticResource SignalGridBrush}"
                                IsHitTestVisible="False"/>
 
-                    <Ellipse x:Name="SignalGlow"
+					<Ellipse x:Name="SignalGlow"
                              Width="390"
                              Height="230"
                              Fill="#1F22D3EE"
                              HorizontalAlignment="Center"
                              VerticalAlignment="Center"
                              RenderTransformOrigin="0.5,0.5">
-                        <Ellipse.RenderTransform>
-                            <ScaleTransform x:Name="SignalGlowScale"/>
-                        </Ellipse.RenderTransform>
-                        <Ellipse.Effect>
-                            <BlurEffect Radius="45"/>
-                        </Ellipse.Effect>
-                    </Ellipse>
+						<Ellipse.RenderTransform>
+							<ScaleTransform x:Name="SignalGlowScale"/>
+						</Ellipse.RenderTransform>
+						<Ellipse.Effect>
+							<BlurEffect Radius="45"/>
+						</Ellipse.Effect>
+					</Ellipse>
 
-                    <Canvas Width="1040"
+					<Canvas Width="1040"
                             Height="300"
                             HorizontalAlignment="Left"
                             VerticalAlignment="Center"
                             IsHitTestVisible="False">
-                        <Canvas.RenderTransform>
-                            <TranslateTransform x:Name="TraceOneTranslate" X="-520"/>
-                        </Canvas.RenderTransform>
-                        <Path Data="M 0,70 C 55,48 110,45 165,68 S 275,92 340,63 S 440,52 520,70 M 520,70 C 575,48 630,45 685,68 S 795,92 860,63 S 960,52 1040,70"
+						<Canvas.RenderTransform>
+							<TranslateTransform x:Name="TraceOneTranslate" X="-520"/>
+						</Canvas.RenderTransform>
+						<Path Data="M 0,70 C 55,48 110,45 165,68 S 275,92 340,63 S 440,52 520,70 M 520,70 C 575,48 630,45 685,68 S 795,92 860,63 S 960,52 1040,70"
                               Stroke="#C084FC"
                               StrokeThickness="2.2"
                               StrokeStartLineCap="Round"
                               StrokeEndLineCap="Round"
                               StrokeLineJoin="Round">
-                            <Path.Effect>
-                                <DropShadowEffect BlurRadius="9"
+							<Path.Effect>
+								<DropShadowEffect BlurRadius="9"
                                                   Color="#A855F7"
                                                   Opacity="0.75"
                                                   ShadowDepth="0"/>
-                            </Path.Effect>
-                        </Path>
-                    </Canvas>
+							</Path.Effect>
+						</Path>
+					</Canvas>
 
-                    <Canvas Width="1040"
+					<Canvas Width="1040"
                             Height="300"
                             HorizontalAlignment="Left"
                             VerticalAlignment="Center"
                             IsHitTestVisible="False">
-                        <Canvas.RenderTransform>
-                            <TranslateTransform x:Name="TraceTwoTranslate" X="-520"/>
-                        </Canvas.RenderTransform>
-                        <Path Data="M 0,158 L 18,166 28,135 38,186 47,126 56,211 65,105 73,229 82,118 91,191 101,91 109,220 118,111 128,176 139,143 151,162 172,154 C 198,145 214,134 232,158 C 250,182 267,176 284,154 C 302,131 319,136 338,160 C 356,181 374,175 391,154 C 410,131 428,137 448,160 C 468,180 487,172 520,158 M 520,158 L 538,166 548,135 558,186 567,126 576,211 585,105 593,229 602,118 611,191 621,91 629,220 638,111 648,176 659,143 671,162 692,154 C 718,145 734,134 752,158 C 770,182 787,176 804,154 C 822,131 839,136 858,160 C 876,181 894,175 911,154 C 930,131 948,137 968,160 C 988,180 1007,172 1040,158"
+						<Canvas.RenderTransform>
+							<TranslateTransform x:Name="TraceTwoTranslate" X="-520"/>
+						</Canvas.RenderTransform>
+						<Path Data="M 0,158 L 18,166 28,135 38,186 47,126 56,211 65,105 73,229 82,118 91,191 101,91 109,220 118,111 128,176 139,143 151,162 172,154 C 198,145 214,134 232,158 C 250,182 267,176 284,154 C 302,131 319,136 338,160 C 356,181 374,175 391,154 C 410,131 428,137 448,160 C 468,180 487,172 520,158 M 520,158 L 538,166 548,135 558,186 567,126 576,211 585,105 593,229 602,118 611,191 621,91 629,220 638,111 648,176 659,143 671,162 692,154 C 718,145 734,134 752,158 C 770,182 787,176 804,154 C 822,131 839,136 858,160 C 876,181 894,175 911,154 C 930,131 948,137 968,160 C 988,180 1007,172 1040,158"
                               Stroke="#00F0FF"
                               StrokeThickness="2.6"
                               StrokeStartLineCap="Round"
                               StrokeEndLineCap="Round"
                               StrokeLineJoin="Round">
-                            <Path.Effect>
-                                <DropShadowEffect BlurRadius="13"
+							<Path.Effect>
+								<DropShadowEffect BlurRadius="13"
                                                   Color="#38BDF8"
                                                   Opacity="0.95"
                                                   ShadowDepth="0"/>
-                            </Path.Effect>
-                        </Path>
-                    </Canvas>
+							</Path.Effect>
+						</Path>
+					</Canvas>
 
-                    <Canvas Width="1040"
+					<Canvas Width="1040"
                             Height="300"
                             HorizontalAlignment="Left"
                             VerticalAlignment="Center"
                             IsHitTestVisible="False">
-                        <Canvas.RenderTransform>
-                            <TranslateTransform x:Name="TraceThreeTranslate" X="-520"/>
-                        </Canvas.RenderTransform>
-                        <Path Data="M 0,238 C 50,236 96,240 144,238 L 205,238 211,226 217,246 223,237 C 265,237 305,240 350,238 L 392,238 398,228 404,245 410,238 C 449,237 484,239 520,238 M 520,238 C 570,236 616,240 664,238 L 725,238 731,226 737,246 743,237 C 785,237 825,240 870,238 L 912,238 918,228 924,245 930,238 C 969,237 1004,239 1040,238"
+						<Canvas.RenderTransform>
+							<TranslateTransform x:Name="TraceThreeTranslate" X="-520"/>
+						</Canvas.RenderTransform>
+						<Path Data="M 0,238 C 50,236 96,240 144,238 L 205,238 211,226 217,246 223,237 C 265,237 305,240 350,238 L 392,238 398,228 404,245 410,238 C 449,237 484,239 520,238 M 520,238 C 570,236 616,240 664,238 L 725,238 731,226 737,246 743,237 C 785,237 825,240 870,238 L 912,238 918,228 924,245 930,238 C 969,237 1004,239 1040,238"
                               Stroke="#38BDF8"
                               StrokeThickness="1.7"
                               Opacity="0.55"
                               StrokeStartLineCap="Round"
                               StrokeEndLineCap="Round">
-                            <Path.Effect>
-                                <DropShadowEffect BlurRadius="7"
+							<Path.Effect>
+								<DropShadowEffect BlurRadius="7"
                                                   Color="#0284C7"
                                                   Opacity="0.7"
                                                   ShadowDepth="0"/>
-                            </Path.Effect>
-                        </Path>
-                    </Canvas>
+							</Path.Effect>
+						</Path>
+					</Canvas>
 
-                    <Canvas IsHitTestVisible="False">
-                        <Line X1="0" X2="520" Y1="77" Y2="77" Stroke="#28C084FC" StrokeDashArray="3,5"/>
-                        <Line X1="0" X2="520" Y1="166" Y2="166" Stroke="#3000F0FF" StrokeDashArray="3,5"/>
-                        <Line X1="0" X2="520" Y1="250" Y2="250" Stroke="#2438BDF8" StrokeDashArray="3,5"/>
-                        <TextBlock Canvas.Left="12" Canvas.Top="62" Text="CH1-CORTICAL" Foreground="#80C084FC" FontFamily="Consolas" FontSize="8"/>
-                        <TextBlock Canvas.Left="12" Canvas.Top="151" Text="CH2-ICTAL" Foreground="#8038BDF8" FontFamily="Consolas" FontSize="8"/>
-                        <TextBlock Canvas.Left="12" Canvas.Top="235" Text="CH3-REF" Foreground="#7038BDF8" FontFamily="Consolas" FontSize="8"/>
-                    </Canvas>
+					<Canvas IsHitTestVisible="False">
+						<Line X1="0" X2="520" Y1="77" Y2="77" Stroke="#28C084FC" StrokeDashArray="3,5"/>
+						<Line X1="0" X2="520" Y1="166" Y2="166" Stroke="#3000F0FF" StrokeDashArray="3,5"/>
+						<Line X1="0" X2="520" Y1="250" Y2="250" Stroke="#2438BDF8" StrokeDashArray="3,5"/>
+					</Canvas>
 
-                    <Grid Width="248"
+					<Grid Width="248"
                           Height="248"
                           HorizontalAlignment="Center"
                           VerticalAlignment="Center"
                           IsHitTestVisible="False">
-                        <Ellipse Stroke="#2638BDF8" StrokeThickness="1"/>
-                        <Ellipse Margin="24" Stroke="#3838BDF8" StrokeThickness="1" StrokeDashArray="4,5" RenderTransformOrigin="0.5,0.5">
-                            <Ellipse.RenderTransform>
-                                <RotateTransform x:Name="RadarRotate"/>
-                            </Ellipse.RenderTransform>
-                        </Ellipse>
-                        <Ellipse Margin="55" Stroke="#3038BDF8" StrokeThickness="1"/>
-                        <Ellipse Margin="84" Stroke="#3838BDF8" StrokeThickness="1" StrokeDashArray="3,4"/>
-                        <Line X1="0" X2="248" Y1="124" Y2="124" Stroke="#2538BDF8" StrokeThickness="1"/>
-                        <Line X1="124" X2="124" Y1="0" Y2="248" Stroke="#2538BDF8" StrokeThickness="1"/>
-                    </Grid>
+						<Ellipse Stroke="#2638BDF8" StrokeThickness="1"/>
+						<Ellipse Margin="24" Stroke="#3838BDF8" StrokeThickness="1" StrokeDashArray="4,5" RenderTransformOrigin="0.5,0.5">
+							<Ellipse.RenderTransform>
+								<RotateTransform x:Name="RadarRotate"/>
+							</Ellipse.RenderTransform>
+						</Ellipse>
+						<Ellipse Margin="55" Stroke="#3038BDF8" StrokeThickness="1"/>
+						<Ellipse Margin="84" Stroke="#3838BDF8" StrokeThickness="1" StrokeDashArray="3,4"/>
+						<Line X1="0" X2="248" Y1="124" Y2="124" Stroke="#2538BDF8" StrokeThickness="1"/>
+						<Line X1="124" X2="124" Y1="0" Y2="248" Stroke="#2538BDF8" StrokeThickness="1"/>
+					</Grid>
 
-                    <StackPanel HorizontalAlignment="Center"
+					<StackPanel HorizontalAlignment="Center"
                                 VerticalAlignment="Center"
                                 Margin="0,10,0,0"
                                 RenderTransformOrigin="0.5,0.5">
-                        <StackPanel.RenderTransform>
-                            <TranslateTransform x:Name="MouseTranslate"/>
-                        </StackPanel.RenderTransform>
+						<StackPanel.RenderTransform>
+							<TranslateTransform x:Name="MouseTranslate"/>
+						</StackPanel.RenderTransform>
 
-                        <Viewbox Width="188" Height="76" Stretch="Uniform">
-                            <Canvas Width="160" Height="64">
-                                <Ellipse Canvas.Left="42" Canvas.Top="46" Width="92" Height="10" Fill="#5038BDF8">
-                                    <Ellipse.Effect>
-                                        <BlurEffect Radius="8"/>
-                                    </Ellipse.Effect>
-                                </Ellipse>
+						<Image Width="230"
+       Height="80"
+       Source="pack://siteoforigin:,,,/Assets/LoadingRat.png"
+       Stretch="Uniform"
+       RenderTransformOrigin="0.5,0.5"
+       RenderOptions.BitmapScalingMode="NearestNeighbor">
+							<Image.RenderTransform>
+								<TransformGroup>
+									<ScaleTransform ScaleX="1.8"
+													ScaleY="1.8"/>
+									<TranslateTransform X="20"
+                    Y="-8"/>
+								</TransformGroup>
+							</Image.RenderTransform>
+						</Image>
 
-                                <Canvas RenderTransformOrigin="1,0.2">
-                                    <Canvas.RenderTransform>
-                                        <RotateTransform x:Name="TailRotate" CenterX="50" CenterY="31"/>
-                                    </Canvas.RenderTransform>
-                                    <Rectangle Canvas.Left="8" Canvas.Top="44" Width="8" Height="4" Fill="#F472B6"/>
-                                    <Rectangle Canvas.Left="16" Canvas.Top="40" Width="8" Height="4" Fill="#FDA4AF"/>
-                                    <Rectangle Canvas.Left="24" Canvas.Top="36" Width="4" Height="4" Fill="#F472B6"/>
-                                    <Rectangle Canvas.Left="28" Canvas.Top="32" Width="8" Height="4" Fill="#FDA4AF"/>
-                                    <Rectangle Canvas.Left="36" Canvas.Top="28" Width="12" Height="4" Fill="#F9A8D4"/>
-                                    <Rectangle Canvas.Left="44" Canvas.Top="31" Width="10" Height="4" Fill="#F472B6"/>
-                                    <Rectangle Canvas.Left="36" Canvas.Top="28" Width="4" Height="4" Fill="#38BDF8"/>
-                                </Canvas>
-
-                                <Rectangle Canvas.Left="52" Canvas.Top="43" Width="9" Height="9" Fill="#475569"/>
-                                <Rectangle Canvas.Left="52" Canvas.Top="49" Width="10" Height="4" Fill="#F472B6"/>
-                                <Rectangle Canvas.Left="70" Canvas.Top="43" Width="9" Height="9" Fill="#64748B"/>
-                                <Rectangle Canvas.Left="70" Canvas.Top="49" Width="10" Height="4" Fill="#FDA4AF"/>
-                                <Rectangle Canvas.Left="94" Canvas.Top="43" Width="9" Height="9" Fill="#475569"/>
-                                <Rectangle Canvas.Left="94" Canvas.Top="49" Width="10" Height="4" Fill="#F472B6"/>
-                                <Rectangle Canvas.Left="111" Canvas.Top="43" Width="9" Height="9" Fill="#64748B"/>
-                                <Rectangle Canvas.Left="111" Canvas.Top="49" Width="10" Height="4" Fill="#FDA4AF"/>
-
-                                <Rectangle Canvas.Left="48" Canvas.Top="28" Width="13" Height="13" Fill="#94A3B8"/>
-                                <Rectangle Canvas.Left="56" Canvas.Top="24" Width="49" Height="21" Fill="#E2E8F0"/>
-                                <Rectangle Canvas.Left="64" Canvas.Top="19" Width="29" Height="20" Fill="#F8FAFC"/>
-                                <Rectangle Canvas.Left="72" Canvas.Top="13" Width="20" Height="9" Fill="#F1F5F9"/>
-                                <Rectangle Canvas.Left="56" Canvas.Top="36" Width="52" Height="9" Fill="#64748B"/>
-                                <Rectangle Canvas.Left="64" Canvas.Top="39" Width="36" Height="5" Fill="#66475569"/>
-
-                                <Rectangle Canvas.Left="91" Canvas.Top="18" Width="19" Height="22" Fill="#E2E8F0"/>
-                                <Rectangle Canvas.Left="110" Canvas.Top="13" Width="9" Height="10" Fill="#CBD5E1"/>
-                                <Rectangle Canvas.Left="112" Canvas.Top="13" Width="5" Height="5" Fill="#F472B6"/>
-                                <Rectangle Canvas.Left="117" Canvas.Top="17" Width="9" Height="10" Fill="#F9A8D4"/>
-                                <Rectangle Canvas.Left="120" Canvas.Top="20" Width="5" Height="5" Fill="#FFFFFF"/>
-
-                                <Rectangle Canvas.Left="103" Canvas.Top="24" Width="23" Height="15" Fill="#E2E8F0"/>
-                                <Rectangle Canvas.Left="124" Canvas.Top="28" Width="14" Height="10" Fill="#CBD5E1"/>
-                                <Rectangle Canvas.Left="136" Canvas.Top="32" Width="5" Height="5" Fill="#475569"/>
-                                <Rectangle Canvas.Left="139" Canvas.Top="32" Width="2" Height="2" Fill="#FB7185"/>
-                                <Rectangle Canvas.Left="123" Canvas.Top="27" Width="5" Height="5" Fill="#0F172A"/>
-                                <Rectangle Canvas.Left="123" Canvas.Top="27" Width="2" Height="2" Fill="#38BDF8"/>
-                                <Line X1="135" X2="151" Y1="32" Y2="29" Stroke="#7DD3FC" StrokeThickness="1"/>
-                                <Line X1="135" X2="153" Y1="35" Y2="35" Stroke="#7DD3FC" StrokeThickness="1"/>
-                                <Line X1="135" X2="149" Y1="37" Y2="41" Stroke="#7DD3FC" StrokeThickness="1"/>
-                            </Canvas>
-                        </Viewbox>
-
-                        <Border Margin="0,4,0,0"
+						<Border Margin="0,4,0,0"
                                 Padding="12,4"
                                 Background="#F20F141A"
                                 BorderBrush="#7338BDF8"
                                 BorderThickness="1"
                                 CornerRadius="12"
                                 HorizontalAlignment="Center">
-                            <StackPanel Orientation="Horizontal">
-                                <Ellipse x:Name="StatusDot"
+							<StackPanel Orientation="Horizontal">
+								<Ellipse x:Name="StatusDot"
                                          Width="7"
                                          Height="7"
                                          Margin="0,0,8,0"
                                          Fill="{StaticResource CyanBrush}"
                                          VerticalAlignment="Center"/>
-                                <TextBlock Text="DECODING RODENT EEG"
+								<TextBlock Text="DECODING RODENT EEG"
                                            Foreground="{StaticResource LightCyanBrush}"
                                            FontFamily="Consolas"
                                            FontSize="9"
                                            FontWeight="SemiBold"/>
-                            </StackPanel>
-                        </Border>
-                    </StackPanel>
-                </Grid>
+							</StackPanel>
+						</Border>
+					</StackPanel>
+				</Grid>
 
-                <Border Grid.Row="2"
+				<Border Grid.Row="2"
                         Padding="20,12"
                         Background="#F515191E"
                         BorderBrush="{StaticResource BorderBrush}"
                         BorderThickness="0,1,0,0"
                         CornerRadius="0,0,22,22">
-                    <Grid>
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="10"/>
-                            <RowDefinition Height="Auto"/>
-                        </Grid.RowDefinitions>
+					<Grid>
+						<Grid.RowDefinitions>
+							<RowDefinition Height="Auto"/>
+							<RowDefinition Height="10"/>
+							<RowDefinition Height="Auto"/>
+						</Grid.RowDefinitions>
 
-                        <Grid Grid.Row="0">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
+						<Grid Grid.Row="0">
+							<Grid.ColumnDefinitions>
+								<ColumnDefinition Width="Auto"/>
+								<ColumnDefinition Width="*"/>
+								<ColumnDefinition Width="Auto"/>
+								<ColumnDefinition Width="Auto"/>
+							</Grid.ColumnDefinitions>
 
-                            <Path Grid.Column="0"
+							<Path Grid.Column="0"
                                   Width="13"
                                   Height="13"
                                   Margin="0,0,8,0"
@@ -490,12 +443,12 @@
                                   StrokeEndLineCap="Round"
                                   RenderTransformOrigin="0.5,0.5"
                                   VerticalAlignment="Center">
-                                <Path.RenderTransform>
-                                    <RotateTransform x:Name="StatusSpin"/>
-                                </Path.RenderTransform>
-                            </Path>
+								<Path.RenderTransform>
+									<RotateTransform x:Name="StatusSpin"/>
+								</Path.RenderTransform>
+							</Path>
 
-                            <TextBlock x:Name="StatusText"
+							<TextBlock x:Name="StatusText"
                                        Grid.Column="1"
                                        Text="Starting seizure playback..."
                                        Foreground="{StaticResource SecondaryTextBrush}"
@@ -505,21 +458,21 @@
                                        TextTrimming="CharacterEllipsis"
                                        VerticalAlignment="Center"/>
 
-                            <Border Grid.Column="2"
+							<Border Grid.Column="2"
                                     Margin="10,0,9,0"
                                     Padding="5,2"
                                     Background="{StaticResource DimBrush}"
                                     BorderBrush="#16FFFFFF"
                                     BorderThickness="1"
                                     CornerRadius="3">
-                                <TextBlock x:Name="ElapsedText"
+								<TextBlock x:Name="ElapsedText"
                                            Text="T+0.00s"
                                            Foreground="#94A3B8"
                                            FontFamily="Consolas"
                                            FontSize="9"/>
-                            </Border>
+							</Border>
 
-                            <TextBlock x:Name="PercentText"
+							<TextBlock x:Name="PercentText"
                                        Grid.Column="3"
                                        Text="0%"
                                        Foreground="{StaticResource CyanBrush}"
@@ -527,9 +480,9 @@
                                        FontSize="10"
                                        FontWeight="Bold"
                                        VerticalAlignment="Center"/>
-                        </Grid>
+						</Grid>
 
-                        <Border x:Name="ProgressTrack"
+						<Border x:Name="ProgressTrack"
                                 Grid.Row="1"
                                 Height="5"
                                 Margin="0,5,0,0"
@@ -538,43 +491,43 @@
                                 BorderThickness="1"
                                 CornerRadius="3"
                                 ClipToBounds="True">
-                            <Border x:Name="ProgressFill"
+							<Border x:Name="ProgressFill"
                                     Width="0"
                                     HorizontalAlignment="Left"
                                     CornerRadius="2">
-                                <Border.Background>
-                                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
-                                        <GradientStop Color="#0284C7" Offset="0"/>
-                                        <GradientStop Color="#22D3EE" Offset="0.55"/>
-                                        <GradientStop Color="#818CF8" Offset="1"/>
-                                    </LinearGradientBrush>
-                                </Border.Background>
-                                <Border.Effect>
-                                    <DropShadowEffect BlurRadius="8"
+								<Border.Background>
+									<LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+										<GradientStop Color="#0284C7" Offset="0"/>
+										<GradientStop Color="#22D3EE" Offset="0.55"/>
+										<GradientStop Color="#818CF8" Offset="1"/>
+									</LinearGradientBrush>
+								</Border.Background>
+								<Border.Effect>
+									<DropShadowEffect BlurRadius="8"
                                                       Color="#38BDF8"
                                                       Opacity="0.85"
                                                       ShadowDepth="0"/>
-                                </Border.Effect>
-                            </Border>
-                        </Border>
+								</Border.Effect>
+							</Border>
+						</Border>
 
-                        <Grid Grid.Row="2"
+						<Grid Grid.Row="2"
                               Margin="0,7,0,0">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
+							<Grid.ColumnDefinitions>
+								<ColumnDefinition Width="Auto"/>
+								<ColumnDefinition Width="*"/>
+								<ColumnDefinition Width="Auto"/>
+							</Grid.ColumnDefinitions>
 
-                            <StackPanel Grid.Column="0"
+							<StackPanel Grid.Column="0"
                                         Orientation="Horizontal"
                                         VerticalAlignment="Center">
-                                <Ellipse x:Name="ThinkingDotOne" Width="5" Height="5" Fill="{StaticResource CyanBrush}"/>
-                                <Ellipse x:Name="ThinkingDotTwo" Width="5" Height="5" Margin="4,0,0,0" Fill="{StaticResource CyanBrush}"/>
-                                <Ellipse x:Name="ThinkingDotThree" Width="5" Height="5" Margin="4,0,0,0" Fill="{StaticResource CyanBrush}"/>
-                            </StackPanel>
+								<Ellipse x:Name="ThinkingDotOne" Width="5" Height="5" Fill="{StaticResource CyanBrush}"/>
+								<Ellipse x:Name="ThinkingDotTwo" Width="5" Height="5" Margin="4,0,0,0" Fill="{StaticResource CyanBrush}"/>
+								<Ellipse x:Name="ThinkingDotThree" Width="5" Height="5" Margin="4,0,0,0" Fill="{StaticResource CyanBrush}"/>
+							</StackPanel>
 
-                            <TextBlock Grid.Column="1"
+							<TextBlock Grid.Column="1"
                                        Margin="8,0,0,0"
                                        Text="Please wait. The mouse is thinking."
                                        Foreground="#B87DD3FC"
@@ -583,31 +536,31 @@
                                        FontWeight="SemiBold"
                                        VerticalAlignment="Center"/>
 
-                            <StackPanel Grid.Column="2"
+							<StackPanel Grid.Column="2"
                                         Orientation="Horizontal"
                                         VerticalAlignment="Center">
-                                <TextBlock Text="SAMPLING:"
+								<TextBlock Text="SAMPLING:"
                                            Foreground="{StaticResource MutedTextBrush}"
                                            FontFamily="Consolas"
                                            FontSize="9"/>
-                                <TextBlock Margin="6,0,0,0"
+								<TextBlock Margin="6,0,0,0"
                                            Text="500 Hz"
                                            Foreground="{StaticResource LightCyanBrush}"
                                            FontFamily="Consolas"
                                            FontSize="9"
                                            FontWeight="Bold"/>
-                            </StackPanel>
-                        </Grid>
-                    </Grid>
-                </Border>
+							</StackPanel>
+						</Grid>
+					</Grid>
+				</Border>
 
-                <Canvas Grid.RowSpan="3" IsHitTestVisible="False">
-                    <Path Width="32" Height="32" Data="M 31,1 L 18,1 C 8,1 1,8 1,18 L 1,31" Stretch="Fill" Stroke="#B338BDF8" StrokeThickness="2"/>
-                    <Path Canvas.Left="488" Width="32" Height="32" Data="M 1,1 L 14,1 C 24,1 31,8 31,18 L 31,31" Stretch="Fill" Stroke="#B338BDF8" StrokeThickness="2"/>
-                    <Path Canvas.Top="436" Width="32" Height="32" Data="M 1,1 L 1,14 C 1,24 8,31 18,31 L 31,31" Stretch="Fill" Stroke="#B338BDF8" StrokeThickness="2"/>
-                    <Path Canvas.Left="488" Canvas.Top="436" Width="32" Height="32" Data="M 31,1 L 31,14 C 31,24 24,31 14,31 L 1,31" Stretch="Fill" Stroke="#B338BDF8" StrokeThickness="2"/>
-                </Canvas>
-            </Grid>
-        </Border>
-    </Grid>
+				<Canvas Grid.RowSpan="3" IsHitTestVisible="False">
+					<Path Width="32" Height="32" Data="M 31,1 L 18,1 C 8,1 1,8 1,18 L 1,31" Stretch="Fill" Stroke="#B338BDF8" StrokeThickness="2"/>
+					<Path Canvas.Left="488" Width="32" Height="32" Data="M 1,1 L 14,1 C 24,1 31,8 31,18 L 31,31" Stretch="Fill" Stroke="#B338BDF8" StrokeThickness="2"/>
+					<Path Canvas.Top="436" Width="32" Height="32" Data="M 1,1 L 1,14 C 1,24 8,31 18,31 L 31,31" Stretch="Fill" Stroke="#B338BDF8" StrokeThickness="2"/>
+					<Path Canvas.Left="488" Canvas.Top="436" Width="32" Height="32" Data="M 31,1 L 31,14 C 31,24 24,31 14,31 L 1,31" Stretch="Fill" Stroke="#B338BDF8" StrokeThickness="2"/>
+				</Canvas>
+			</Grid>
+		</Border>
+	</Grid>
 </Window>

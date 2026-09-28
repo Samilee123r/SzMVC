@@ -114,6 +114,43 @@ namespace SzMVC.Models
             }
         }
 
+        /// <summary>
+        /// One seizure selection made during secondary review. These are held
+        /// in memory only and are never written to the primary summary file.
+        /// </summary>
+        public sealed class ReviewComparisonPoint
+        {
+            public int ChannelNumber { get; }
+            public string AnimalId { get; }
+            public int SeizureNumber { get; }
+            public int StartSecond { get; }
+            public int EndSecond { get; }
+            public string SeizureType { get; }
+            public string Notes { get; }
+
+            public ReviewComparisonPoint(
+                int channelNumber,
+                string animalId,
+                int startSecond,
+                int endSecond,
+                int seizureNumber = 0,
+                string seizureType = "",
+                string notes = "")
+            {
+                ChannelNumber = channelNumber;
+                AnimalId = animalId ?? string.Empty;
+                SeizureNumber = Math.Max(0, seizureNumber);
+                StartSecond = Math.Min(startSecond, endSecond);
+                EndSecond = Math.Max(startSecond, endSecond);
+                SeizureType = seizureType ?? string.Empty;
+                Notes = notes ?? string.Empty;
+            }
+
+            public int MiddleSecond =>
+                StartSecond +
+                Math.Max(0, EndSecond - StartSecond) / 2;
+        }
+
         public sealed class SaveSeizureResult
         {
             public string SummaryPath { get; }
@@ -319,12 +356,18 @@ namespace SzMVC.Models
 
             try
             {
-                return await SaveSeizureCoreAsync(
-                        channelIndex,
-                        startSecond,
-                        endSecond,
-                        seizureType,
-                        notes)
+                // WaitAsync commonly completes synchronously when no other save
+                // is active. Invoke the whole core on the thread pool so its
+                // synchronous prefix (directory creation, cross-process lock
+                // retries, allocation, and summary scanning) can never run on
+                // the WPF dispatcher thread.
+                return await Task.Run(() =>
+                        SaveSeizureCoreAsync(
+                            channelIndex,
+                            startSecond,
+                            endSecond,
+                            seizureType,
+                            notes))
                     .ConfigureAwait(false);
             }
             finally
@@ -489,6 +532,66 @@ namespace SzMVC.Models
                 videoErrorMessage);
         }
 
+        /// <summary>
+        /// Creates an empty recording-level seizure summary (Seizure\{base}.txt) if
+        /// one does not exist yet. Called when a primary review starts with
+        /// Reviewing checked, so the recording has a seizure file before the first
+        /// seizure is marked. An existing summary is never modified.
+        /// </summary>
+        public string EnsureSummaryFileExists()
+        {
+            if (!_sessionOperationGate.Wait(0))
+            {
+                throw new InvalidOperationException(
+                    "A seizure save or delete operation is already in progress.");
+            }
+
+            try
+            {
+                string seizureFolder;
+                string baseFileName;
+
+                lock (_acqReadLock)
+                {
+                    EnsureOpen();
+                    seizureFolder = GetSeizureFolder();
+                    baseFileName = GetBaseAcqName(_acqReader.filePath);
+                }
+
+                string summaryPath = Path.Combine(seizureFolder, $"{baseFileName}.txt");
+
+                if (File.Exists(summaryPath))
+                    return summaryPath;
+
+                Directory.CreateDirectory(seizureFolder);
+
+                // Same cross-process lock used by the save and delete paths.
+                using FileStream recordingWriterLock =
+                    AcquireRecordingWriterLock(seizureFolder, baseFileName);
+
+                try
+                {
+                    // CreateNew never truncates. If another SzMVC instance created the
+                    // file a moment ago, its contents are left untouched.
+                    new FileStream(
+                        summaryPath,
+                        FileMode.CreateNew,
+                        FileAccess.Write,
+                        FileShare.None).Dispose();
+                }
+                catch (IOException) when (File.Exists(summaryPath))
+                {
+                    // Already created by another writer.
+                }
+
+                return summaryPath;
+            }
+            finally
+            {
+                _sessionOperationGate.Release();
+            }
+        }
+
         public IReadOnlyList<SavedSeizureRecord> LoadSavedSeizureRecords()
         {
             if (!_sessionOperationGate.Wait(0))
@@ -512,6 +615,10 @@ namespace SzMVC.Models
         {
             EnsureOpen();
             _seizureCounts.Clear();
+
+            TryDeleteStaleRecordingWriterLock(
+                GetSeizureFolder(),
+                GetBaseAcqName(_acqReader.filePath));
 
             string summaryPath = GetSummaryPath();
             if (!File.Exists(summaryPath))
@@ -1912,30 +2019,83 @@ namespace SzMVC.Models
                 $"No unused seizure number is available for {animalId}.");
         }
 
+        private static string GetRecordingWriterLockPath(
+            string seizureFolder,
+            string baseFileName)
+        {
+            return Path.Combine(
+                seizureFolder,
+                $"{baseFileName}.szmvc.write.lock");
+        }
+
+        /// <summary>
+        /// Opens the cross-process writer lock for one recording. The lock file
+        /// exists only while the returned stream is open: DeleteOnClose tells
+        /// Windows to remove it when the handle closes, including when the
+        /// process ends unexpectedly, so no .szmvc.write.lock is left behind.
+        /// </summary>
         private static FileStream AcquireRecordingWriterLock(
             string seizureFolder,
             string baseFileName)
         {
-            string lockPath = Path.Combine(
-                seizureFolder,
-                $"{baseFileName}.szmvc.write.lock");
+            string lockPath = GetRecordingWriterLockPath(seizureFolder, baseFileName);
 
+            const int maxAttempts = 5;
+            const int retryDelayMilliseconds = 100;
+
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    return new FileStream(
+                        lockPath,
+                        FileMode.OpenOrCreate,
+                        FileAccess.ReadWrite,
+                        FileShare.None,
+                        bufferSize: 1,
+                        FileOptions.DeleteOnClose);
+                }
+                // IOException: another SzMVC instance holds the lock.
+                // UnauthorizedAccessException: the previous holder just closed
+                // it and Windows is still completing the delete-on-close.
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    if (attempt < maxAttempts)
+                    {
+                        Thread.Sleep(retryDelayMilliseconds);
+                        continue;
+                    }
+
+                    throw new InvalidOperationException(
+                        "Another copy of SzMVC is currently saving or deleting seizures " +
+                        "for this recording. Wait for it to finish, then try again.",
+                        ex);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Removes a lock file left behind by older versions, which never
+        /// deleted it. If another instance currently holds the lock, Windows
+        /// refuses the delete and the file is left alone.
+        /// </summary>
+        private static void TryDeleteStaleRecordingWriterLock(
+            string seizureFolder,
+            string baseFileName)
+        {
             try
             {
-                // The file may remain after a crash, but the operating system
-                // releases its handle. Existence alone never means it is locked.
-                return new FileStream(
-                    lockPath,
-                    FileMode.OpenOrCreate,
-                    FileAccess.ReadWrite,
-                    FileShare.None);
+                string lockPath = GetRecordingWriterLockPath(seizureFolder, baseFileName);
+                if (File.Exists(lockPath))
+                    File.Delete(lockPath);
             }
-            catch (IOException ex)
+            catch (IOException)
             {
-                throw new InvalidOperationException(
-                    "Another copy of SzMVC is currently saving or deleting seizures " +
-                    "for this recording. Wait for it to finish, then try again.",
-                    ex);
+                // In use by another instance.
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // In use, pending delete, or read-only folder.
             }
         }
 
@@ -1994,6 +2154,261 @@ namespace SzMVC.Models
                 name = name.Substring(0, name.Length - 4);
 
             return name;
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // SECONDARY REVIEW DISCREPANCIES
+        // ─────────────────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// A seizure from either review, reduced to the fields needed for
+        /// matching and for writing one discrepancy row.
+        /// </summary>
+        private sealed class DiscrepancyCandidate
+        {
+            public int ChannelNumber { get; }
+            public string AnimalId { get; }
+            public int SeizureNumber { get; }
+            public int StartSecond { get; }
+            public int EndSecond { get; }
+            public int DurationSeconds { get; }
+            public string SeizureType { get; }
+            public string Notes { get; }
+
+            public int MiddleSecond =>
+                StartSecond + Math.Max(0, EndSecond - StartSecond) / 2;
+
+            public DiscrepancyCandidate(
+                int channelNumber,
+                string animalId,
+                int seizureNumber,
+                int startSecond,
+                int endSecond,
+                int durationSeconds,
+                string seizureType,
+                string notes)
+            {
+                ChannelNumber = channelNumber;
+                AnimalId = animalId ?? string.Empty;
+                SeizureNumber = seizureNumber;
+                StartSecond = Math.Min(startSecond, endSecond);
+                EndSecond = Math.Max(startSecond, endSecond);
+                DurationSeconds = durationSeconds > 0
+                    ? durationSeconds
+                    : Math.Max(1, EndSecond - StartSecond);
+                SeizureType = seizureType ?? string.Empty;
+                Notes = notes ?? string.Empty;
+            }
+        }
+
+        /// <summary>
+        /// Compares the primary review (read from the recording's seizure
+        /// summary) against the in-memory secondary review and writes
+        /// Seizure\{base}_disc.txt.
+        ///
+        /// Each row uses the normal seizure summary layout without the DAT
+        /// column, followed by one extra column holding the initials of the
+        /// reviewer who marked that seizure. Only unmatched seizures are
+        /// written. An empty file means both reviews agreed. If the original
+        /// review has no reviewer recorded, its rows are labeled "NoInitials".
+        ///
+        /// Matching ("hitbox") rules:
+        ///   • Both seizures must be on the same channel (or, for legacy rows
+        ///     with no channel number, the same animal ID).
+        ///   • Each selection is widened by <paramref name="hitboxToleranceSeconds"/>
+        ///     on both sides. Two seizures match when the widened ranges overlap.
+        ///     So any real overlap always matches, and two selections that miss
+        ///     each other by up to 2 × tolerance seconds still match.
+        ///   • Matching is one-to-one. When several pairings are possible, the
+        ///     pairs with the most real overlap are claimed first, then the pairs
+        ///     whose midpoints are closest. This is decided across the whole file,
+        ///     so a poor early pairing cannot take a better later partner.
+        /// </summary>
+        public string WriteSecondaryReviewDiscrepancyFile(
+            string primaryReviewerInitials,
+            string secondaryReviewerInitials,
+            IReadOnlyList<SavedSeizureRecord> primaryRecords,
+            IReadOnlyList<ReviewComparisonPoint> secondaryRecords,
+            int hitboxToleranceSeconds = 2)
+        {
+            string seizureFolder;
+            string baseFileName;
+
+            lock (_acqReadLock)
+            {
+                EnsureOpen();
+                seizureFolder = GetSeizureFolder();
+                baseFileName = GetBaseAcqName(_acqReader.filePath);
+            }
+
+            int tolerance = Math.Max(0, hitboxToleranceSeconds);
+
+            List<DiscrepancyCandidate> primary = (primaryRecords ?? Array.Empty<SavedSeizureRecord>())
+                .Where(record => record != null)
+                .Select(record => new DiscrepancyCandidate(
+                    record.ChannelNumber,
+                    record.AnimalId,
+                    record.SeizureNumber,
+                    record.StartSecond,
+                    record.EndSecond,
+                    record.DurationSeconds,
+                    record.SeizureType,
+                    record.Notes))
+                .ToList();
+
+            List<DiscrepancyCandidate> secondary = (secondaryRecords ?? Array.Empty<ReviewComparisonPoint>())
+                .Where(record => record != null)
+                .Select(record => new DiscrepancyCandidate(
+                    record.ChannelNumber,
+                    record.AnimalId,
+                    record.SeizureNumber,
+                    record.StartSecond,
+                    record.EndSecond,
+                    record.EndSecond - record.StartSecond,
+                    record.SeizureType,
+                    record.Notes))
+                .ToList();
+
+            MatchReviews(
+                primary,
+                secondary,
+                tolerance,
+                out HashSet<int> matchedPrimary,
+                out HashSet<int> matchedSecondary);
+
+            string primaryUser = NormalizeReviewerColumn(primaryReviewerInitials, "NoInitials");
+            string secondaryUser = NormalizeReviewerColumn(secondaryReviewerInitials, "SECONDARY");
+
+            var discrepancies = primary
+                .Select((candidate, index) => (candidate, index, user: primaryUser, isPrimary: true))
+                .Where(item => !matchedPrimary.Contains(item.index))
+                .Concat(secondary
+                    .Select((candidate, index) => (candidate, index, user: secondaryUser, isPrimary: false))
+                    .Where(item => !matchedSecondary.Contains(item.index)))
+                .OrderBy(item => item.candidate.StartSecond)
+                .ThenBy(item => item.candidate.ChannelNumber)
+                .ThenBy(item => item.isPrimary ? 0 : 1)
+                .ToList();
+
+            List<string> lines = new List<string>(discrepancies.Count);
+
+            foreach (var item in discrepancies)
+            {
+                DiscrepancyCandidate candidate = item.candidate;
+
+                lines.Add(BuildDiscrepancyLine(candidate, item.user));
+            }
+
+            Directory.CreateDirectory(seizureFolder);
+
+            string discrepancyPath = Path.Combine(
+                seizureFolder,
+                $"{baseFileName}_disc.txt");
+
+            using FileStream recordingWriterLock =
+                AcquireRecordingWriterLock(seizureFolder, baseFileName);
+
+            WriteAllLinesAtomically(discrepancyPath, lines);
+
+            return discrepancyPath;
+        }
+
+        /// <summary>
+        /// Same columns and formatting as the normal seizure summary, except the
+        /// DAT column is removed and the reviewer's initials are appended:
+        /// Channel, Animal ID, Seizure #, Middle Time, Duration, Notes, Type, User.
+        /// </summary>
+        private static string BuildDiscrepancyLine(
+            DiscrepancyCandidate candidate,
+            string user)
+        {
+            string safeAnimalId = NormalizeSingleLine(
+                EegLabel.Sanitize(candidate.AnimalId, candidate.ChannelNumber - 1));
+
+            return string.Join(
+                "\t",
+                candidate.ChannelNumber.ToString(),
+                safeAnimalId,
+                candidate.SeizureNumber.ToString(),
+                FormatRecordingTime(candidate.MiddleSecond),
+                candidate.DurationSeconds.ToString(),
+                NormalizeSingleLine(candidate.Notes),
+                NormalizeSingleLine(candidate.SeizureType),
+                user);
+        }
+
+        private static void MatchReviews(
+            IReadOnlyList<DiscrepancyCandidate> primary,
+            IReadOnlyList<DiscrepancyCandidate> secondary,
+            int toleranceSeconds,
+            out HashSet<int> matchedPrimary,
+            out HashSet<int> matchedSecondary)
+        {
+            matchedPrimary = new HashSet<int>();
+            matchedSecondary = new HashSet<int>();
+
+            var pairs = new List<(int p, int s, int overlap, int middleGap)>();
+
+            for (int p = 0; p < primary.Count; p++)
+            {
+                for (int s = 0; s < secondary.Count; s++)
+                {
+                    DiscrepancyCandidate a = primary[p];
+                    DiscrepancyCandidate b = secondary[s];
+
+                    if (!IsSameChannel(a, b))
+                        continue;
+
+                    // Widened hitboxes. End seconds are exclusive, so strict
+                    // "<" means ranges that merely touch after widening do not
+                    // overlap by a full second and are not matched.
+                    long aStart = (long)a.StartSecond - toleranceSeconds;
+                    long aEnd = (long)a.EndSecond + toleranceSeconds;
+                    long bStart = (long)b.StartSecond - toleranceSeconds;
+                    long bEnd = (long)b.EndSecond + toleranceSeconds;
+
+                    if (!(aStart < bEnd && bStart < aEnd))
+                        continue;
+
+                    int realOverlap = Math.Max(
+                        0,
+                        Math.Min(a.EndSecond, b.EndSecond) -
+                        Math.Max(a.StartSecond, b.StartSecond));
+
+                    int middleGap = Math.Abs(a.MiddleSecond - b.MiddleSecond);
+
+                    pairs.Add((p, s, realOverlap, middleGap));
+                }
+            }
+
+            foreach (var pair in pairs
+                         .OrderByDescending(pair => pair.overlap)
+                         .ThenBy(pair => pair.middleGap)
+                         .ThenBy(pair => pair.p)
+                         .ThenBy(pair => pair.s))
+            {
+                if (matchedPrimary.Contains(pair.p) || matchedSecondary.Contains(pair.s))
+                    continue;
+
+                matchedPrimary.Add(pair.p);
+                matchedSecondary.Add(pair.s);
+            }
+        }
+
+        private static bool IsSameChannel(DiscrepancyCandidate a, DiscrepancyCandidate b)
+        {
+            if (a.ChannelNumber > 0 && b.ChannelNumber > 0)
+                return a.ChannelNumber == b.ChannelNumber;
+
+            // Legacy summary rows may not carry a channel number.
+            return !string.IsNullOrWhiteSpace(a.AnimalId) &&
+                   string.Equals(a.AnimalId, b.AnimalId, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string NormalizeReviewerColumn(string? initials, string fallback)
+        {
+            string normalized = NormalizeSingleLine(initials).ToUpperInvariant();
+            return string.IsNullOrWhiteSpace(normalized) ? fallback : normalized;
         }
     }
 }

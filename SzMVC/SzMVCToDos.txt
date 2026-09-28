@@ -2,12 +2,22 @@ IHK differences - ignore for now
 
 complete not completed
 
-Secondary review needs:
-require new initials and double check to see if they are different initials than what has been saved in the settings file. This will then be saved locally on the computer and we are not going to do a different kind of file. Computer dies or whatever, that person is fucked and will just have to do it again. The file will be saved as the normal date but with _disc for discrepancy at the end. The new file will have different columns for the different intials
+scroll wheel test
+
+swap screen test 
+
+options to not save video when selecting a seizure
+
+recording day selection buttons meh
+
+load screen rat meh
 
 
 
 
+
+
+Th 6:40-7:56
 
 
 

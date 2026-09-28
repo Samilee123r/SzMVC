@@ -3,9 +3,9 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Browse For Recording Day"
         Width="720"
-        Height="760"
+        Height="800"
         MinWidth="600"
-        MinHeight="500"
+        MinHeight="540"
         WindowStartupLocation="CenterScreen"
         WindowStyle="None"
         ResizeMode="NoResize"
@@ -109,6 +109,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
@@ -123,14 +124,15 @@
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
 
-            <StackPanel>
-                <TextBlock FontSize="22"
-                           FontWeight="SemiBold"
-                           Text="Select a recording day" />
-                <TextBlock Margin="0,4,0,0"
-                           Foreground="#94A3B8"
-                           Text="Expand drives and folders below. Recording dates are selectable endpoints and do not expand." />
-            </StackPanel>
+            <!-- Window title. The header grid is also the drag area, so the
+                 title does not capture the mouse. -->
+            <TextBlock Grid.Column="0"
+                       VerticalAlignment="Center"
+                       FontSize="20"
+                       FontWeight="SemiBold"
+                       Foreground="#F8FAFC"
+                       IsHitTestVisible="False"
+                       Text="Browse For Recording Day" />
 
             <Button Grid.Column="1"
                     MinWidth="82"
@@ -173,7 +175,63 @@
                        Text="No seizure file" />
         </StackPanel>
 
-        <Border Grid.Row="2"
+        <!-- Network path box. Typing \\server\share\... (or a mapped drive
+             path) and pressing Enter or Go opens it under Network and
+             remembers it for the next launch. -->
+        <Grid Grid.Row="2"
+              Margin="0,0,0,10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <Border Grid.Column="0"
+                    MinHeight="34"
+                    Background="#0D1A2B"
+                    BorderBrush="#24364D"
+                    BorderThickness="1">
+                <Grid>
+                    <TextBox x:Name="PathTextBox"
+                             Padding="8,0"
+                             VerticalContentAlignment="Center"
+                             Background="Transparent"
+                             BorderThickness="0"
+                             CaretBrush="#67E8F9"
+                             FontSize="13"
+                             Foreground="#E2E8F0"
+                             SelectionBrush="#0E7490"
+                             KeyDown="PathTextBox_KeyDown" />
+
+                    <TextBlock Margin="11,0,0,0"
+                               VerticalAlignment="Center"
+                               FontSize="13"
+                               Foreground="#64748B"
+                               IsHitTestVisible="False"
+                               Text="Network path, e.g. \\server\share\Units">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Text, ElementName=PathTextBox}"
+                                                 Value="">
+                                        <Setter Property="Visibility" Value="Visible" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                </Grid>
+            </Border>
+
+            <Button x:Name="GoToPathButton"
+                    Grid.Column="1"
+                    MinWidth="64"
+                    Style="{StaticResource BrowserButtonStyle}"
+                    Content="Go"
+                    Click="GoToPathButton_Click" />
+        </Grid>
+
+        <Border Grid.Row="3"
                 Background="#0D1A2B"
                 BorderBrush="#24364D"
                 BorderThickness="1">
@@ -211,7 +269,7 @@
             </Grid>
         </Border>
 
-        <Border Grid.Row="3"
+        <Border Grid.Row="4"
                 Margin="0,12,0,12"
                 Padding="10,8"
                 Background="#0D1A2B"
@@ -223,7 +281,7 @@
                        TextWrapping="Wrap" />
         </Border>
 
-        <Grid Grid.Row="4">
+        <Grid Grid.Row="5">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
@@ -233,7 +291,8 @@
                        Margin="2,0,12,0"
                        VerticalAlignment="Center"
                        Foreground="#67E8F9"
-                       FontWeight="SemiBold" />
+                       FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis" />
 
             <StackPanel Grid.Column="1" Orientation="Horizontal">
                 <Button Style="{StaticResource BrowserButtonStyle}"

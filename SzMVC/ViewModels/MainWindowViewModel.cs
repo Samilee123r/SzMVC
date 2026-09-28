@@ -57,6 +57,26 @@ namespace SzMVC.ViewModels
         private int? _spectrogramChannelIndex;
 
         private int _screenChangeDelaySeconds = 2;
+        private bool _isSecondaryReview;
+        private string _secondaryReviewerInitials = string.Empty;
+        private string _primaryReviewerInitials = string.Empty;
+
+        /// <summary>
+        /// Secondary-review selections. These live only in memory for the
+        /// current session and are never written to the primary seizure file.
+        /// If the application closes early the secondary review starts over.
+        /// </summary>
+        private readonly List<SecondaryReviewSeizure> _secondaryReviewSeizures = new List<SecondaryReviewSeizure>();
+        private int _nextSecondaryReviewSeizureId = 1;
+
+        /// <summary>
+        /// True once the secondary reviewer has reached the end of the file.
+        /// After that, any add or delete immediately rewrites *_disc.txt so the
+        /// file always reflects the reviewer's final selections.
+        /// </summary>
+        private bool _secondaryReviewFinalized;
+
+        private const int SecondaryReviewHitboxToleranceSeconds = 2;
 
         private readonly object _acqReadLock = new();
         private readonly Dictionary<int, RenderedEegWindow> _renderCache = new();
@@ -248,6 +268,42 @@ namespace SzMVC.ViewModels
                 DatStatus = sourceRecord.DatStatus;
                 VideoFile = sourceRecord.VideoFile;
                 VideoStatus = sourceRecord.VideoStatus;
+            }
+        }
+
+        private sealed class SecondaryReviewSeizure
+        {
+            /// <summary>
+            /// Session-unique id. It is stored in SavedSeizureSelection.SummaryLineIndex
+            /// and SavedSeizureRecord.SummaryLineIndex so the existing popup,
+            /// box-open and box-delete code can identify a secondary seizure
+            /// exactly the same way it identifies a primary summary row.
+            /// </summary>
+            public int Id { get; }
+            public int ChannelIndex { get; }
+            public int ChannelNumber => ChannelIndex + 1;
+            public string AnimalId { get; }
+            public int StartSecond { get; }
+            public int EndSecond { get; }
+            public string SeizureType { get; }
+            public string Notes { get; }
+
+            public SecondaryReviewSeizure(
+                int id,
+                int channelIndex,
+                string animalId,
+                int startSecond,
+                int endSecond,
+                string seizureType,
+                string notes)
+            {
+                Id = id;
+                ChannelIndex = channelIndex;
+                AnimalId = animalId ?? string.Empty;
+                StartSecond = Math.Min(startSecond, endSecond);
+                EndSecond = Math.Max(startSecond, endSecond);
+                SeizureType = seizureType ?? string.Empty;
+                Notes = notes ?? string.Empty;
             }
         }
 
@@ -756,6 +812,12 @@ namespace SzMVC.ViewModels
             }
         }
 
+        public bool IsSecondaryReview
+        {
+            get => _isSecondaryReview;
+            private set => SetProperty(ref _isSecondaryReview, value);
+        }
+
         public int ScreenChangeDelaySeconds
         {
             get => _screenChangeDelaySeconds;
@@ -1180,6 +1242,13 @@ namespace SzMVC.ViewModels
             IsReviewProgressEnabled = isEnabled;
         }
 
+        /// <summary>
+        /// Creates the recording's seizure summary file if it does not exist yet
+        /// and returns its path. An existing summary is left unchanged.
+        /// </summary>
+        public string EnsureSeizureSummaryFileExists()
+            => _seizureCaptureService.EnsureSummaryFileExists();
+
         public void EnterFastDetectionMode()
         {
             if (!_acqReader.isOpen)
@@ -1576,6 +1645,25 @@ namespace SzMVC.ViewModels
                 return;
             }
 
+            // Secondary review never writes to the primary seizure file.
+            if (IsSecondaryReview)
+            {
+                AddSecondaryReviewSeizure(
+                    record.ChannelIndex,
+                    startSecond,
+                    endSecond,
+                    details.SeizureType,
+                    details.Notes);
+
+                _temporaryFastDetectionSelectionIds.Remove(record.DetectionId);
+
+                FastDetectionStatus = $"Saved selected detection as seizure at {startSecond}s to {endSecond}s.";
+                FastDetectionReviewStatus = $"Saved confirmed seizure: Ch {record.ChannelIndex + 1}, {startSecond}s to {endSecond}s.";
+
+                ContinueFastDetectionReviewAfterSelectionChanged();
+                return;
+            }
+
             _isSaving = true;
             CommandManager.InvalidateRequerySuggested();
 
@@ -1940,7 +2028,10 @@ namespace SzMVC.ViewModels
             if (IsFastDetectionMode)
                 return;
 
-            if (IsFastMode)
+            // Speed changes apply only while fast play is running. When playback is
+            // paused (for example after marking a seizure during fast play), Right
+            // Arrow flips to the next page, as the hotkey help describes.
+            if (IsFastMode && _playback.IsPlaying)
             {
                 // In fast mode, a shorter pause between screens means faster playback.
                 int oldDelay = ScreenChangeDelaySeconds;
@@ -1963,7 +2054,8 @@ namespace SzMVC.ViewModels
             if (IsFastDetectionMode)
                 return;
 
-            if (IsFastMode)
+            // See HandleRightArrowHotKey: paused playback always pages.
+            if (IsFastMode && _playback.IsPlaying)
             {
                 // Match the 1-5 second range offered in the video-window settings.
                 int oldDelay = ScreenChangeDelaySeconds;
@@ -2100,6 +2192,12 @@ namespace SzMVC.ViewModels
 
         private void LoadSavedSelectionsFromDisk()
         {
+            if (IsSecondaryReview)
+            {
+                LoadSecondaryReviewSelections();
+                return;
+            }
+
             _savedSelections.Clear();
 
             try
@@ -2167,6 +2265,23 @@ namespace SzMVC.ViewModels
             {
                 SavedSeizureReviewRows = Array.Empty<SavedSeizureReviewRow>();
                 SavedSeizureReviewStatus = "Saved Seizures: open a file to load saved seizures.";
+                return;
+            }
+
+            if (IsSecondaryReview)
+            {
+                // The Saved Seizures popup shows the secondary reviewer's own
+                // in-memory selections, never the primary summary file.
+                IReadOnlyList<SeizureCaptureService.SavedSeizureRecord> secondaryRecords =
+                    BuildSecondaryReviewRecords();
+
+                SavedSeizureReviewRows = secondaryRecords
+                    .Select((record, index) => new SavedSeizureReviewRow(record, index + 1))
+                    .ToArray();
+
+                SavedSeizureReviewStatus = secondaryRecords.Count == 0
+                    ? "Saved Seizures: none found."
+                    : $"Saved Seizures: {secondaryRecords.Count} total saved seizure(s).";
                 return;
             }
 
@@ -2332,6 +2447,9 @@ namespace SzMVC.ViewModels
                     Array.Empty<string>());
             }
 
+            if (IsSecondaryReview)
+                return DeleteSecondaryReviewSeizures(rows);
+
             _playback.Pause();
             IsPlaying = _playback.IsPlaying;
 
@@ -2436,8 +2554,11 @@ namespace SzMVC.ViewModels
 
             if (playbackSecond >= currentWindowEnd)
             {
-                int windowsAhead = Math.Max(1, (playbackSecond - currentWindowStart) / WindowSecondsSetting);
-                return ClampWindowStart(currentWindowStart + windowsAhead * WindowSecondsSetting);
+                // A delayed dispatcher callback must never turn into a multi-page
+                // jump. PlaybackService also caps fast-play clock advancement,
+                // but keeping this page-selection rule bounded makes the UI safe
+                // even if a stale or externally supplied second is far ahead.
+                return ClampWindowStart(currentWindowStart + WindowSecondsSetting);
             }
 
             if (playbackSecond < currentWindowStart)
@@ -2554,12 +2675,8 @@ namespace SzMVC.ViewModels
             // bin to the exclusive end boundary used by DAT/MP4 export and the
             // summary file. A same-bin drag is therefore a valid one-second
             // seizure rather than an empty selection.
-            CompleteCaptureSelection(
-                start,
-                new SeizureCapturePoint(
-                    start.ChannelIndex,
-                    point.Second,
-                    point.WindowStartSecond));
+            CompleteCaptureSelection(start,
+                new SeizureCapturePoint(start.ChannelIndex, point.Second, point.WindowStartSecond));
         }
 
         /// <summary>
@@ -2637,21 +2754,31 @@ namespace SzMVC.ViewModels
         /// Keeping the active overlay in inclusive-bin form makes its right edge
         /// agree with the release cursor while the save range remains precise.
         /// </summary>
+        /// <summary>
+        /// Converts the two inclusive display bins to the half-open range used
+        /// by storage and export: [first selected bin, last selected bin + 1).
+        /// Keeping the active overlay in inclusive-bin form makes its right edge
+        /// agree with the release cursor while the save range remains precise.
+        /// </summary>
         private async void CompleteCaptureSelection(
             SeizureCapturePoint start,
             SeizureCapturePoint end)
         {
             int firstSelectedBin = Math.Min(start.Second, end.Second);
             int lastSelectedBin = Math.Max(start.Second, end.Second);
+
             int recordingDurationSeconds = _acqReader.durationSeconds;
 
             int endSecondExclusive = lastSelectedBin == int.MaxValue
                 ? int.MaxValue
                 : lastSelectedBin + 1;
-            endSecondExclusive = Math.Min(endSecondExclusive, recordingDurationSeconds);
 
-            // Capture the completed range and clear the pending endpoint before
-            // opening the details window. Any later click starts a fresh cycle.
+            endSecondExclusive = Math.Min(
+                endSecondExclusive,
+                recordingDurationSeconds);
+
+            // The two endpoints have now been captured. Clear the pending start
+            // before showing the details dialog so a later click begins a new selection.
             _pendingCaptureStart = null;
 
             if (recordingDurationSeconds <= 0 ||
@@ -2659,32 +2786,86 @@ namespace SzMVC.ViewModels
             {
                 ClearSelection();
                 ClearHighlightedChannel();
+
                 CaptureStatus =
                     "The selected seizure range was outside the recording and was cancelled.";
+
                 CommandManager.InvalidateRequerySuggested();
                 return;
             }
 
+            // Keep the visible selection in inclusive-bin form.
             SelectionStartSecond = firstSelectedBin;
             SelectionEndSecond = lastSelectedBin;
             SelectionChannelIndex = start.ChannelIndex;
             HighlightedChannelIndex = start.ChannelIndex;
 
-            SeizureDetailsRequest detailsRequest = CreateSeizureDetailsRequest(
-                start.ChannelIndex,
-                firstSelectedBin,
-                endSecondExclusive);
-            SeizureDetails? details = SeizureDetailsRequested?.Invoke(detailsRequest);
+            // Create this ONCE. Do not declare detailsRequest or
+            // endSecondExclusive anywhere else in this method.
+            SeizureDetailsRequest detailsRequest =
+                CreateSeizureDetailsRequest(
+                    start.ChannelIndex,
+                    firstSelectedBin,
+                    endSecondExclusive);
+
+            SeizureDetails? details =
+                SeizureDetailsRequested?.Invoke(detailsRequest);
 
             if (details == null)
             {
                 ClearSelection();
                 ClearHighlightedChannel();
-                CaptureStatus =
-                    "Seizure details were cancelled. " +
-                    "Seizure capture is still on. Click and drag across a seizure to try again.";
+
+                CaptureStatus = IsSecondaryReview
+                    ? "Secondary seizure details were cancelled. " +
+                      "Click and drag across a seizure to try again."
+                    : "Seizure details were cancelled. " +
+                      "Seizure capture is still on. " +
+                      "Click and drag across a seizure to try again.";
+
+                CommandManager.InvalidateRequerySuggested();
                 return;
             }
+
+            // -----------------------------------------------------------------
+            // SECONDARY REVIEW
+            // -----------------------------------------------------------------
+            //
+            // Secondary-review seizures are intentionally NOT sent through
+            // SaveSeizureAsync(). They remain in memory until the secondary
+            // review reaches the end of the recording, where they are compared
+            // against the primary review and written to *_disc.txt.
+            //
+            if (IsSecondaryReview)
+            {
+                // Match the normal one-shot seizure-selection behavior.
+                IsSeizureCaptureMode = false;
+                _pendingCaptureStart = null;
+                ClearHighlightedChannel();
+                ClearSelection();
+
+                // Set the status first so a discrepancy-file rewrite error
+                // (only possible after the end was reached) is appended, not lost.
+                CaptureStatus =
+                    $"Saved seizure: channel {detailsRequest.ChannelIndex + 1}, " +
+                    $"{detailsRequest.StartSecond}s to {detailsRequest.EndSecond}s.\n" +
+                    "Seizure capture off. Click EEG signal to jump video.";
+
+                AddSecondaryReviewSeizure(
+                    detailsRequest.ChannelIndex,
+                    detailsRequest.StartSecond,
+                    detailsRequest.EndSecond,
+                    details.SeizureType,
+                    details.Notes);
+
+                MarkCurrentFastDetectionCandidateConfirmedIfNeeded();
+                CommandManager.InvalidateRequerySuggested();
+                return;
+            }
+
+            // -----------------------------------------------------------------
+            // NORMAL / PRIMARY REVIEW
+            // -----------------------------------------------------------------
 
             _isSaving = true;
             CommandManager.InvalidateRequerySuggested();
@@ -2695,21 +2876,21 @@ namespace SzMVC.ViewModels
             {
                 CaptureStatus = "Saving seizure…";
 
-                SeizureCaptureService.SaveSeizureResult saveResult = await _seizureCaptureService.SaveSeizureAsync(
-                    detailsRequest.ChannelIndex,
-                    detailsRequest.StartSecond,
-                    detailsRequest.EndSecond,
-                    details.SeizureType,
-                    details.Notes);
+                SeizureCaptureService.SaveSeizureResult saveResult =
+                    await _seizureCaptureService.SaveSeizureAsync(
+                        detailsRequest.ChannelIndex,
+                        detailsRequest.StartSecond,
+                        detailsRequest.EndSecond,
+                        details.SeizureType,
+                        details.Notes);
 
-                // Record the confirmed selection so EEGPlot can redraw it.
+                // Record the confirmed primary seizure so EEGPlot can redraw it.
                 AddSavedSelection(
                     detailsRequest.ChannelIndex,
                     detailsRequest.StartSecond,
                     detailsRequest.EndSecond);
 
-                // A completed seizure selection should be a one-shot action.
-                // Seizures are rare, so automatically leave capture mode after a successful save.
+                // A completed seizure selection is a one-shot action.
                 IsSeizureCaptureMode = false;
                 _pendingCaptureStart = null;
                 ClearHighlightedChannel();
@@ -2736,7 +2917,8 @@ namespace SzMVC.ViewModels
             }
             catch (Exception ex)
             {
-                CaptureStatus = $"Could not save seizure: {ex.Message}";
+                CaptureStatus =
+                    $"Could not save seizure: {ex.Message}";
             }
             finally
             {
@@ -3191,14 +3373,21 @@ namespace SzMVC.ViewModels
                 {
                     renderedWindow = await Task.Run(() =>
                     {
-                        if (cts.IsCancellationRequested || requestVersion != _renderRequestVersion)
-                            return null;
+                        try
+                        {
+                            if (cts.IsCancellationRequested || requestVersion != _renderRequestVersion)
+                                return null;
 
-                        return CreateRenderedWindow(
-                            startSecond,
-                            secondsToRead,
-                            suppressSixtyHz,
-                            cts.Token);
+                            return CreateRenderedWindow(
+                                startSecond,
+                                secondsToRead,
+                                suppressSixtyHz,
+                                cts.Token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            return null;   // superseded by a newer slider position
+                        }
                     }, cts.Token);
                 }
 
@@ -3351,8 +3540,6 @@ namespace SzMVC.ViewModels
 
         private void ApplyRenderedWindow(RenderedEegWindow renderedWindow)
         {
-            _playback.SetWindowStart(renderedWindow.StartSecond);
-
             StartSecond = renderedWindow.StartSecond;
             WindowSecondsValue = renderedWindow.WindowSeconds;
             ChannelData = renderedWindow.ChannelData;
@@ -3362,6 +3549,12 @@ namespace SzMVC.ViewModels
             // render, which does not go through RenderAtSecond.
             _targetWindowStart = renderedWindow.StartSecond;
             _targetWindowSeconds = renderedWindow.WindowSeconds;
+
+            // Confirm the page only after its data has been applied. In fast
+            // mode PlaybackService starts the configured dwell interval here,
+            // so asynchronous rendering cannot shorten the time reviewers have
+            // to inspect this screen.
+            _playback.SetWindowStart(renderedWindow.StartSecond);
 
             QueueNextWindowPrefetch(renderedWindow.StartSecond);
         }
@@ -3406,20 +3599,27 @@ namespace SzMVC.ViewModels
 
             Task<RenderedEegWindow?> prefetchTask = Task.Run(() =>
             {
-                prefetchWorkToken.ThrowIfCancellationRequested();
-
-                if (cacheGeneration != Volatile.Read(ref _renderCacheGeneration) ||
-                    prefetchGeneration != Volatile.Read(ref _prefetchGeneration) ||
-                    !_acqReader.isOpen)
+                try
                 {
-                    return null;
-                }
+                    prefetchWorkToken.ThrowIfCancellationRequested();
 
-                return CreateRenderedWindow(
-                    nextStartSecond,
-                    secondsToRead,
-                    suppressSixtyHz,
-                    prefetchWorkToken);
+                    if (cacheGeneration != Volatile.Read(ref _renderCacheGeneration) ||
+                        prefetchGeneration != Volatile.Read(ref _prefetchGeneration) ||
+                        !_acqReader.isOpen)
+                    {
+                        return null;
+                    }
+
+                    return CreateRenderedWindow(
+                        nextStartSecond,
+                        secondsToRead,
+                        suppressSixtyHz,
+                        prefetchWorkToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    return null;   // prefetch no longer needed
+                }
             }, prefetchWorkToken);
 
             _prefetchTasks[nextStartSecond] = prefetchTask;
@@ -4125,6 +4325,305 @@ namespace SzMVC.ViewModels
             OnPropertyChanged(nameof(SpeedText));
 
             CommandManager.InvalidateRequerySuggested();
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // SECONDARY REVIEW
+        //
+        // To the reviewer, a secondary review looks exactly like a normal one:
+        // red boxes, the Saved Seizures popup, opening and deleting seizures all
+        // behave the same. The difference is where the data lives. Selections
+        // are kept in _secondaryReviewSeizures (memory only) and are never
+        // written to the primary seizure summary, DAT, or MP4 files. When the
+        // end of the recording is reached, they are compared against the
+        // primary summary and the differences are written to *_disc.txt.
+        // ─────────────────────────────────────────────────────────────────────
+
+        public void BeginSecondaryReview(
+            string secondaryReviewerInitials,
+            string primaryReviewerInitials)
+        {
+            string secondary =
+                (secondaryReviewerInitials ?? string.Empty)
+                    .Trim()
+                    .ToUpperInvariant();
+
+            string primary =
+                (primaryReviewerInitials ?? string.Empty)
+                    .Trim()
+                    .ToUpperInvariant();
+
+            if (string.IsNullOrWhiteSpace(secondary))
+                throw new ArgumentException(
+                    "Secondary reviewer initials are required.",
+                    nameof(secondaryReviewerInitials));
+
+            if (string.Equals(
+                    secondary,
+                    primary,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException(
+                    "The secondary reviewer must use different initials.",
+                    nameof(secondaryReviewerInitials));
+            }
+
+            _primaryReviewerInitials = primary;
+            _secondaryReviewerInitials = secondary;
+
+            _secondaryReviewSeizures.Clear();
+            _nextSecondaryReviewSeizureId = 1;
+            _secondaryReviewFinalized = false;
+
+            IsSecondaryReview = true;
+
+            // Make sure no unfinished primary seizure selection is carried into
+            // the secondary review.
+            _pendingCaptureStart = null;
+            ClearSelection();
+            ClearHighlightedChannel();
+
+            // The primary review's red boxes were loaded during startup. Replace
+            // them with the (empty) secondary set so the second reviewer is not
+            // influenced by the first reviewer's selections.
+            LoadSavedSelectionsFromDisk();
+            RefreshSavedSeizureReviewRows();
+        }
+
+        public void EndSecondaryReview()
+        {
+            _secondaryReviewSeizures.Clear();
+            _nextSecondaryReviewSeizureId = 1;
+
+            _primaryReviewerInitials = string.Empty;
+            _secondaryReviewerInitials = string.Empty;
+
+            _secondaryReviewFinalized = false;
+            IsSecondaryReview = false;
+
+            _pendingCaptureStart = null;
+            ClearSelection();
+            ClearHighlightedChannel();
+
+            if (_acqReader.isOpen)
+            {
+                LoadSavedSelectionsFromDisk();
+                RefreshSavedSeizureReviewRows();
+            }
+        }
+
+        /// <summary>
+        /// Called when the secondary reviewer reaches the end of the recording.
+        /// Writes *_disc.txt and returns its path. After this, any further add or
+        /// delete rewrites the file automatically.
+        /// </summary>
+        public string FinalizeSecondaryReview()
+        {
+            if (!IsSecondaryReview)
+                throw new InvalidOperationException(
+                    "The current session is not a secondary review.");
+
+            string path = WriteSecondaryReviewDiscrepancyFile();
+            _secondaryReviewFinalized = true;
+            return path;
+        }
+
+        private string WriteSecondaryReviewDiscrepancyFile()
+        {
+            // The primary review is always re-read from disk at comparison time.
+            IReadOnlyList<SeizureCaptureService.SavedSeizureRecord> primaryRecords =
+                _seizureCaptureService.LoadSavedSeizureRecords();
+
+            SeizureCaptureService.ReviewComparisonPoint[] secondaryRecords =
+                BuildSecondaryReviewRecords()
+                    .Select(record =>
+                        new SeizureCaptureService.ReviewComparisonPoint(
+                            record.ChannelNumber,
+                            record.AnimalId,
+                            record.StartSecond,
+                            record.EndSecond,
+                            record.SeizureNumber,
+                            record.SeizureType,
+                            record.Notes))
+                    .ToArray();
+
+            return _seizureCaptureService.WriteSecondaryReviewDiscrepancyFile(
+                _primaryReviewerInitials,
+                _secondaryReviewerInitials,
+                primaryRecords,
+                secondaryRecords,
+                SecondaryReviewHitboxToleranceSeconds);
+        }
+
+        private void RewriteDiscrepancyFileIfFinalized()
+        {
+            if (!IsSecondaryReview || !_secondaryReviewFinalized)
+                return;
+
+            try
+            {
+                WriteSecondaryReviewDiscrepancyFile();
+            }
+            catch (Exception ex)
+            {
+                Trace.TraceError($"Could not update secondary review discrepancies: {ex}");
+                string errorMessage = ex.Message.Replace('\r', ' ').Replace('\n', ' ');
+                CaptureStatus =
+                    $"{CaptureStatus}\nCould not update the discrepancy file ({errorMessage}).";
+            }
+        }
+
+        /// <summary>
+        /// Presents the in-memory secondary selections as SavedSeizureRecords so
+        /// the existing popup, open, and delete code can use them unchanged.
+        /// Seizure numbers are assigned per animal in the order they were marked,
+        /// and close up after deletions, matching the primary summary behavior.
+        /// </summary>
+        private IReadOnlyList<SeizureCaptureService.SavedSeizureRecord> BuildSecondaryReviewRecords()
+        {
+            if (!_acqReader.isOpen)
+                return Array.Empty<SeizureCaptureService.SavedSeizureRecord>();
+
+            string baseFileName = GetBaseAcqName(_acqReader.filePath);
+            Dictionary<string, int> countByAnimal =
+                new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            List<SeizureCaptureService.SavedSeizureRecord> records = new();
+
+            foreach (SecondaryReviewSeizure seizure in _secondaryReviewSeizures)
+            {
+                countByAnimal.TryGetValue(seizure.AnimalId, out int count);
+                int seizureNumber = count + 1;
+                countByAnimal[seizure.AnimalId] = seizureNumber;
+
+                records.Add(new SeizureCaptureService.SavedSeizureRecord(
+                    summaryLineIndex: seizure.Id,
+                    rawSummaryLine: $"secondary-review:{seizure.Id}",
+                    fileName: baseFileName,
+                    channelNumber: seizure.ChannelNumber,
+                    animalId: seizure.AnimalId,
+                    seizureNumber: seizureNumber,
+                    startSecond: seizure.StartSecond,
+                    endSecond: seizure.EndSecond,
+                    durationSeconds: Math.Max(1, seizure.EndSecond - seizure.StartSecond),
+                    seizureType: seizure.SeizureType,
+                    notes: seizure.Notes,
+                    snippetFile: string.Empty,
+                    datFile: string.Empty,
+                    datStatus: string.Empty,
+                    videoFile: string.Empty,
+                    videoStatus: string.Empty));
+            }
+
+            return records;
+        }
+
+        private void AddSecondaryReviewSeizure(
+            int channelIndex,
+            int startSecond,
+            int endSecond,
+            string seizureType,
+            string notes)
+        {
+            string animalId = EegLabel.Resolve(ChannelLabels, channelIndex);
+
+            SecondaryReviewSeizure seizure = new SecondaryReviewSeizure(
+                _nextSecondaryReviewSeizureId++,
+                channelIndex,
+                animalId,
+                startSecond,
+                endSecond,
+                seizureType,
+                notes);
+
+            _secondaryReviewSeizures.Add(seizure);
+
+            // Draw the red box exactly as a saved primary seizure would be drawn.
+            _savedSelections.Add(new SavedSeizureSelection(
+                seizure.ChannelIndex,
+                seizure.StartSecond,
+                seizure.EndSecond,
+                seizure.Id));
+            SavedSelections = _savedSelections.ToArray();
+
+            RefreshSavedSeizureReviewRows();
+            RewriteDiscrepancyFileIfFinalized();
+        }
+
+        private void RebuildSecondarySavedSelections()
+        {
+            _savedSelections.Clear();
+
+            foreach (SecondaryReviewSeizure seizure in _secondaryReviewSeizures)
+            {
+                _savedSelections.Add(new SavedSeizureSelection(
+                    seizure.ChannelIndex,
+                    seizure.StartSecond,
+                    seizure.EndSecond,
+                    seizure.Id));
+            }
+
+            SavedSelections = _savedSelections.ToArray();
+        }
+
+        private void LoadSecondaryReviewSelections()
+        {
+            RebuildSecondarySavedSelections();
+
+            CaptureStatus = _savedSelections.Count > 0
+                ? $"Loaded {_savedSelections.Count} previously marked seizure(s). " +
+                  "Seizure capture off. Click EEG signal to jump video."
+                : "No previous seizure selections found. " +
+                  "Seizure capture off. Click EEG signal to jump video.";
+        }
+
+        private SeizureCaptureService.DeleteSeizuresResult DeleteSecondaryReviewSeizures(
+            IReadOnlyCollection<SavedSeizureReviewRow> rows)
+        {
+            HashSet<int> ids = rows
+                .Where(row => row != null)
+                .Select(row => row.SourceRecord.SummaryLineIndex)
+                .ToHashSet();
+
+            int removedCount = _secondaryReviewSeizures.RemoveAll(
+                seizure => ids.Contains(seizure.Id));
+
+            List<string> errors = new();
+
+            if (removedCount < ids.Count)
+            {
+                errors.Add(
+                    $"{ids.Count - removedCount} selected seizure(s) could not be found.");
+            }
+
+            if (removedCount > 0)
+            {
+                _pendingCaptureStart = null;
+                ClearSelection();
+                ClearHighlightedChannel();
+                RebuildSecondarySavedSelections();
+                RefreshSavedSeizureReviewRows();
+            }
+
+            if (errors.Count == 0)
+            {
+                CaptureStatus = removedCount == 1
+                    ? "Deleted 1 saved seizure and its associated files."
+                    : $"Deleted {removedCount} saved seizures and their associated files.";
+            }
+            else
+            {
+                CaptureStatus = string.Join(" ", errors);
+            }
+
+            if (removedCount > 0)
+                RewriteDiscrepancyFileIfFinalized();
+
+            CommandManager.InvalidateRequerySuggested();
+
+            return new SeizureCaptureService.DeleteSeizuresResult(
+                ids.Count,
+                removedCount,
+                errors);
         }
     }
 }

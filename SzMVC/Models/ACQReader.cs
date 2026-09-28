@@ -337,14 +337,13 @@ namespace SzMVC.Models
         }
 
         /// <summary>
-        /// Calculates the exact largest absolute raw sample for every physical
-        /// channel in each recording hour. These values intentionally use
-        /// the same zero-centered raw samples that EEGPlot draws, so an Auto Zoom
-        /// factor derived from them can place the largest peak at the requested
-        /// row-fill target without clipping it. A trailing partial hour is omitted
-        /// so it reuses the preceding complete hour's zoom. If the entire recording
-        /// is shorter than one hour, all available data is calculated once because
-        /// there is no preceding hour to reuse.
+        /// Calculates the largest absolute deviation from the hourly mean for
+        /// every physical channel in each recording hour. This uses the same
+        /// centered amplitude convention as calculateHourlyRms and EEGPlot, so a
+        /// channel's DC offset cannot distort its Auto Zoom reference. A trailing
+        /// partial hour is omitted so it reuses the preceding complete hour's zoom.
+        /// If the entire recording is shorter than one hour, all available data is
+        /// calculated once because there is no preceding hour to reuse.
         /// </summary>
         public double[][] calculateHourlyAbsolutePeaks()
         {
@@ -732,7 +731,7 @@ namespace SzMVC.Models
 
                 for (int channelIndex = 0; channelIndex < sourceChannelCount; channelIndex++)
                 {
-                    channelPeaks[channelIndex] = calculateAbsolutePeak(
+                    channelPeaks[channelIndex] = calculateCenteredAbsolutePeak(
                         source[channelIndex],
                         startSample,
                         samplesInInterval);
@@ -789,7 +788,7 @@ namespace SzMVC.Models
             {
                 int startSecond = checked(intervalIndex * SecondsPerHour);
                 source.Seek(computeSeekPoint(startSecond), SeekOrigin.Begin);
-                result[intervalIndex] = calculateAbsolutePeaksFromInterleavedStream(
+                result[intervalIndex] = calculateCenteredAbsolutePeaksFromInterleavedStream(
                     source,
                     sourceChannelCount,
                     samplesInInterval);
@@ -798,7 +797,7 @@ namespace SzMVC.Models
             return result;
         }
 
-        private static double calculateAbsolutePeak(
+        private static double calculateCenteredAbsolutePeak(
             int[] source,
             long startSample,
             int sampleCount)
@@ -818,21 +817,31 @@ namespace SzMVC.Models
             if (availableCount <= 0)
                 return 0.0;
 
-            long peak = 0;
             long endSample = checked(startSample + availableCount);
+            double mean = 0.0;
+            int minimum = source[startSample];
+            int maximum = minimum;
+            long observedCount = 0;
 
             for (long sampleIndex = startSample; sampleIndex < endSample; sampleIndex++)
             {
-                long magnitude = Math.Abs((long)source[sampleIndex]);
+                int sample = source[sampleIndex];
+                observedCount++;
+                mean += (sample - mean) / observedCount;
 
-                if (magnitude > peak)
-                    peak = magnitude;
+                if (sample < minimum)
+                    minimum = sample;
+
+                if (sample > maximum)
+                    maximum = sample;
             }
 
-            return peak;
+            return Math.Max(
+                Math.Abs(minimum - mean),
+                Math.Abs(maximum - mean));
         }
 
-        private static double[] calculateAbsolutePeaksFromInterleavedStream(
+        private static double[] calculateCenteredAbsolutePeaksFromInterleavedStream(
             Stream source,
             int sourceChannelCount,
             int samplesRequested)
@@ -846,7 +855,9 @@ namespace SzMVC.Models
             int framesPerBuffer = Math.Max(1, DecodeBufferTargetBytes / bytesPerFrame);
             int bufferBytes = checked(framesPerBuffer * bytesPerFrame);
             byte[] buffer = ArrayPool<byte>.Shared.Rent(bufferBytes);
-            long[] channelPeaks = new long[sourceChannelCount];
+            double[] channelMeans = new double[sourceChannelCount];
+            int[] channelMinimums = new int[sourceChannelCount];
+            int[] channelMaximums = new int[sourceChannelCount];
             int totalFramesRead = 0;
 
             try
@@ -867,13 +878,28 @@ namespace SzMVC.Models
 
                     for (int frame = 0; frame < completeFramesRead; frame++)
                     {
+                        long observedCount = (long)totalFramesRead + frame + 1L;
+
                         for (int channel = 0; channel < sourceChannelCount; channel++)
                         {
                             int sample = readInt32LittleEndian(buffer, sourceOffset);
-                            long magnitude = Math.Abs((long)sample);
 
-                            if (magnitude > channelPeaks[channel])
-                                channelPeaks[channel] = magnitude;
+                            if (observedCount == 1L)
+                            {
+                                channelMinimums[channel] = sample;
+                                channelMaximums[channel] = sample;
+                            }
+                            else
+                            {
+                                if (sample < channelMinimums[channel])
+                                    channelMinimums[channel] = sample;
+
+                                if (sample > channelMaximums[channel])
+                                    channelMaximums[channel] = sample;
+                            }
+
+                            channelMeans[channel] +=
+                                (sample - channelMeans[channel]) / observedCount;
 
                             sourceOffset += BytesPerSample;
                         }
@@ -890,8 +916,15 @@ namespace SzMVC.Models
                 ArrayPool<byte>.Shared.Return(buffer);
             }
 
-            for (int channel = 0; channel < sourceChannelCount; channel++)
-                result[channel] = channelPeaks[channel];
+            if (totalFramesRead > 0)
+            {
+                for (int channel = 0; channel < sourceChannelCount; channel++)
+                {
+                    result[channel] = Math.Max(
+                        Math.Abs(channelMinimums[channel] - channelMeans[channel]),
+                        Math.Abs(channelMaximums[channel] - channelMeans[channel]));
+                }
+            }
 
             return result;
         }
