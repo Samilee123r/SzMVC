@@ -43,6 +43,97 @@ using WpfMenuItem = System.Windows.Controls.MenuItem;
 
 namespace SzMVC.Views
 {
+    /// <summary>Shared peak fitting and continuous waveform geometry for both EEG displays.</summary>
+    internal static class EegTraceRenderer
+    {
+        private const double AutoZoomReferenceFactor = 1.5;
+        private const double AutoZoomTargetFillFraction = 0.90;
+
+        /// <summary>Reduces automatic magnification when a displayed peak would reach a row boundary.</summary>
+        internal static double LimitAutoZoom(double requestedZoom, double referenceAmplitude, double mean, int minimum, int maximum)
+        {
+            double centeredPeak = Math.Max(Math.Abs(minimum - mean), Math.Abs(maximum - mean));
+
+            if (centeredPeak <= 0.0)
+                return requestedZoom;
+
+            double fittingZoom = AutoZoomReferenceFactor * AutoZoomTargetFillFraction * referenceAmplitude / centeredPeak;
+
+            // This is a display-only safeguard. It may go below the manual slider
+            // minimum, and scales the entire trace instead of flattening its peaks.
+            return Math.Min(requestedZoom, fittingZoom);
+        }
+
+        /// <summary>Connects first, minimum, maximum, and last samples per pixel bucket in time order.</summary>
+        internal static StreamGeometry CreateGeometry(int[] samples, double plotLeft, double plotWidth, Func<int, double> toY)
+        {
+            StreamGeometry geometry = new StreamGeometry();
+
+            if (samples.Length == 0 || plotWidth <= 0.0)
+            {
+                geometry.Freeze();
+                return geometry;
+            }
+
+            using (StreamGeometryContext context = geometry.Open())
+            {
+                context.BeginFigure(new Point(plotLeft, toY(samples[0])), isFilled: false, isClosed: false);
+
+                if (samples.Length == 1)
+                {
+                    context.LineTo(new Point(plotLeft + plotWidth, toY(samples[0])), isStroked: true, isSmoothJoin: false);
+                }
+                else
+                {
+                    int lastSampleIndex = 0;
+                    double xStep = plotWidth / (samples.Length - 1.0);
+
+                    // Add a sample once, keeping every segment connected and moving forward in time.
+                    void AppendSample(int sampleIndex)
+                    {
+                        if (sampleIndex <= lastSampleIndex)
+                            return;
+
+                        context.LineTo(new Point(plotLeft + sampleIndex * xStep, toY(samples[sampleIndex])), isStroked: true, isSmoothJoin: false);
+                        lastSampleIndex = sampleIndex;
+                    }
+
+                    int visibleColumns = Math.Max(2, (int)Math.Ceiling(plotWidth));
+
+                    if (samples.Length > visibleColumns * 2)
+                    {
+                        for (int column = 0; column < visibleColumns; column++)
+                        {
+                            int start = (int)((long)column * samples.Length / visibleColumns);
+                            int end = (int)((long)(column + 1) * samples.Length / visibleColumns);
+                            int minimumIndex = start;
+                            int maximumIndex = start;
+
+                            for (int i = start + 1; i < end; i++)
+                            {
+                                if (samples[i] < samples[minimumIndex]) minimumIndex = i;
+                                if (samples[i] > samples[maximumIndex]) maximumIndex = i;
+                            }
+
+                            AppendSample(start);
+                            AppendSample(Math.Min(minimumIndex, maximumIndex));
+                            AppendSample(Math.Max(minimumIndex, maximumIndex));
+                            AppendSample(end - 1);
+                        }
+                    }
+                    else
+                    {
+                        for (int i = 1; i < samples.Length; i++)
+                            AppendSample(i);
+                    }
+                }
+            }
+
+            geometry.Freeze();
+            return geometry;
+        }
+    }
+
     public sealed class SavedSeizureDeleteRequestedEventArgs : EventArgs
     {
         public SavedSeizureSelection Selection { get; }
@@ -232,6 +323,11 @@ namespace SzMVC.Views
                 nameof(ChannelVisibility), typeof(bool[]), typeof(EEGPlot),
                 new PropertyMetadata(Array.Empty<bool>(), OnPlotDataChanged));
 
+        public static readonly DependencyProperty IsAutoZoomEnabledProperty =
+            DependencyProperty.Register(
+                nameof(IsAutoZoomEnabled), typeof(bool), typeof(EEGPlot),
+                new PropertyMetadata(false, OnPlotDataChanged));
+
         public static readonly DependencyProperty AllowChannelOverlapProperty =
             DependencyProperty.Register(
                 nameof(AllowChannelOverlap), typeof(bool), typeof(EEGPlot),
@@ -352,6 +448,13 @@ namespace SzMVC.Views
         {
             get => (double[])GetValue(ChannelZoomFactorsProperty);
             set => SetValue(ChannelZoomFactorsProperty, value);
+        }
+
+        /// <summary>Fits visible peaks within the row only while automatic zoom is enabled.</summary>
+        public bool IsAutoZoomEnabled
+        {
+            get => (bool)GetValue(IsAutoZoomEnabledProperty);
+            set => SetValue(IsAutoZoomEnabledProperty, value);
         }
 
         /// <summary>
@@ -1369,7 +1472,8 @@ namespace SzMVC.Views
         /// Raw mode is the default. It subtracts the current window mean from each
         /// Int32 sample, then applies the recording's centered RMS-limited reference
         /// amplitude. Later amplitude changes are preserved as playback advances,
-        /// while DC offset and isolated saturated samples do not define the scale.
+        /// while DC offset does not define the scale. Automatic zoom checks the
+        /// full visible peak before drawing so centering or filtering cannot crop it.
         ///
         /// Normalized mode retains the original behavior: each channel is scaled
         /// independently from its own minimum and maximum in the current window.
@@ -1392,33 +1496,27 @@ namespace SzMVC.Views
             double rowTop = rowCenter - rowHeight / 2.0;
             double rowBottom = rowTop + rowHeight;
 
-            int min = 0;
-            int max = 0;
-            long range = 0;
-            bool flat = false;
+            int min = samples[0];
+            int max = samples[0];
             double windowMean = 0.0;
 
-            if (UseSignalNormalization)
+            // Read the baseline and full peak from the actual displayed samples,
+            // including FIR-filtered data, without changing those samples.
+            for (int i = 0; i < samples.Length; i++)
             {
-                min = samples[0];
-                max = samples[0];
-
-                foreach (int value in samples)
-                {
-                    if (value < min) min = value;
-                    if (value > max) max = value;
-                }
-
-                range = (long)max - min;
-                flat = range == 0;
+                int value = samples[i];
+                windowMean += (value - windowMean) / (i + 1.0);
+                if (value < min) min = value;
+                if (value > max) max = value;
             }
-            else
+
+            long range = (long)max - min;
+            bool flat = range == 0;
+            double referenceAmplitude = GetRawReferenceAmplitude();
+
+            if (IsAutoZoomEnabled && !UseSignalNormalization)
             {
-                // Raw samples are retained in ChannelData and in every exported
-                // file. Center only the display calculation so a channel's DC
-                // offset cannot pin the waveform to a contained-row boundary.
-                for (int i = 0; i < samples.Length; i++)
-                    windowMean += (samples[i] - windowMean) / (i + 1.0);
+                zoomFactor = EegTraceRenderer.LimitAutoZoom(zoomFactor, referenceAmplitude, windowMean, min, max);
             }
 
             double usableHalfHeight = Math.Max(1.0, rowHeight / 2.0 - 1.0);
@@ -1439,10 +1537,9 @@ namespace SzMVC.Views
                     return rowCenter - displayValue * rowHeight * zoomFactor;
                 }
 
-                // This is the inverse of BuildHourlyAutoZoomFactors. The
-                // RMS-limited hourly display amplitude lands at 95% of the
-                // usable half-row. Hidden channels still enlarge rowHeight.
-                displayValue = (sample - windowMean) / GetRawReferenceAmplitude();
+                // Use the shared recording scale and the actual row height.
+                // Automatic zoom leaves a margin around the complete peak.
+                displayValue = (sample - windowMean) / referenceAmplitude;
                 return rowCenter -
                     displayValue *
                     usableHalfHeight *
@@ -1460,60 +1557,7 @@ namespace SzMVC.Views
                 return Math.Max(1.0, Math.Min(PlotCanvas.ActualHeight - 1.0, y));
             }
 
-            int visibleColumns = Math.Max(2, (int)Math.Ceiling(plotWidth));
-
-            StreamGeometry geom = new StreamGeometry();
-            using (StreamGeometryContext ctx = geom.Open())
-            {
-                // Do not draw more horizontal detail than the screen can show.
-                // For dense EEG windows this reduces tens of thousands of points
-                // per channel to roughly one min/max envelope per pixel column.
-                if (samples.Length > visibleColumns * 2)
-                {
-                    int columnCount = Math.Min(visibleColumns, samples.Length);
-
-                    for (int column = 0; column < columnCount; column++)
-                    {
-                        int start = (int)((long)column * samples.Length / columnCount);
-                        int end = (int)((long)(column + 1) * samples.Length / columnCount);
-
-                        if (end <= start)
-                            end = Math.Min(samples.Length, start + 1);
-
-                        int bucketMin = samples[start];
-                        int bucketMax = samples[start];
-
-                        for (int i = start + 1; i < end; i++)
-                        {
-                            int sample = samples[i];
-                            if (sample < bucketMin) bucketMin = sample;
-                            if (sample > bucketMax) bucketMax = sample;
-                        }
-
-                        double x = plotLeft +
-                                   column / (double)Math.Max(1, columnCount - 1) * plotWidth;
-
-                        ctx.BeginFigure(new Point(x, ToY(bucketMin)), isFilled: false, isClosed: false);
-                        ctx.LineTo(new Point(x, ToY(bucketMax)), isStroked: true, isSmoothJoin: false);
-                    }
-                }
-                else
-                {
-                    double xStep = plotWidth / Math.Max(1, samples.Length - 1);
-                    ctx.BeginFigure(new Point(plotLeft, ToY(samples[0])), isFilled: false, isClosed: false);
-
-                    for (int i = 1; i < samples.Length; i++)
-                    {
-                        double x = plotLeft + i * xStep;
-                        ctx.LineTo(
-                            new Point(x, ToY(samples[i])),
-                            isStroked: true,
-                            isSmoothJoin: false);
-                    }
-                }
-            }
-
-            geom.Freeze();
+            StreamGeometry geom = EegTraceRenderer.CreateGeometry(samples, plotLeft, plotWidth, ToY);
 
             PlotCanvas.Children.Add(new Path
             {
@@ -1521,6 +1565,8 @@ namespace SzMVC.Views
                 Stroke = SignalStrokeBrush,
                 StrokeThickness = 1.1,
                 StrokeLineJoin = PenLineJoin.Round,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
                 IsHitTestVisible = false
             });
         }

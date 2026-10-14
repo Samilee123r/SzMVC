@@ -77,8 +77,7 @@ namespace SzMVC.Models
             public string VideoFile { get; }
             public string VideoStatus { get; }
 
-            public SavedSeizureRecord(
-                int summaryLineIndex,
+            public SavedSeizureRecord(int summaryLineIndex,
                 string rawSummaryLine,
                 string fileName,
                 int channelNumber,
@@ -776,7 +775,7 @@ namespace SzMVC.Models
                 RollBackStagedFiles(deletedFileStages);
                 errors.Add(
                     "Could not renumber the remaining seizures after deletion: " +
-                    NormalizeSingleLine(ex.Message));
+                    NormalizeSingleLine(ex.ToString()));
                 _seizureCounts.Clear();
 
                 return new DeleteSeizuresResult(
@@ -1113,25 +1112,23 @@ namespace SzMVC.Models
             string datSnippetFileName,
             string seizureType)
         {
-            int middleSecond = startSecond + (Math.Max(0, endSecond - startSecond) / 2);
             string datFileStem = NormalizeSingleLine(
                 Path.GetFileNameWithoutExtension(datSnippetFileName));
             string safeAnimalId = NormalizeSingleLine(
                 EegLabel.Sanitize(animalId, channelNumber - 1));
 
-            // The final summary is TSV rather than unquoted CSV. NormalizeSingleLine
-            // removes tabs while preserving commas, so notes and seizure types round-trip
-            // without changing the text or shifting subsequent fields.
+            // Match the original program's comma-separated layout. The time
+            // column stores the seizure start rather than its midpoint.
             return string.Join(
-                "\t",
+                ", ",
                 channelNumber.ToString(),
                 safeAnimalId,
                 seizureNumber.ToString(),
-                FormatRecordingTime(middleSecond),
+                FormatRecordingTime(startSecond),
                 durationSeconds.ToString(),
-                NormalizeSingleLine(notes),
+                NormalizeSummaryField(notes),
                 datFileStem,
-                NormalizeSingleLine(seizureType));
+                NormalizeSummaryField(seizureType));
         }
 
         private static void RollBackRenumberedFiles(
@@ -1252,13 +1249,17 @@ namespace SzMVC.Models
                 return false;
             }
 
+            // Earlier tab-separated summaries stored the seizure midpoint.
+            // Convert it to the start before constructing the saved record.
+            int startSecond = Math.Max(0, middleSecond - (durationSeconds / 2));
+
             return TryCreateFinalSummaryRecord(
                 rawLine,
                 summaryLineIndex,
                 channelNumber,
                 GetPart(1),
                 seizureNumber,
-                middleSecond,
+                startSecond,
                 durationSeconds,
                 GetPart(5),
                 GetPart(6),
@@ -1288,20 +1289,20 @@ namespace SzMVC.Models
             // commas can still be recovered and counted.
             int timingIndex = -1;
             int seizureNumber = 0;
-            int middleSecond = 0;
+            int startSecond = 0;
             int durationSeconds = 0;
 
             for (int index = 3; index <= parts.Length - 5; index++)
             {
                 if (int.TryParse(GetPart(index - 1), out int candidateSeizureNumber) &&
                     candidateSeizureNumber > 0 &&
-                    TryParseRecordingTime(GetPart(index), out int candidateMiddleSecond) &&
+                    TryParseRecordingTime(GetPart(index), out int candidateStartSecond) &&
                     int.TryParse(GetPart(index + 1), out int candidateDurationSeconds) &&
                     candidateDurationSeconds > 0)
                 {
                     timingIndex = index;
                     seizureNumber = candidateSeizureNumber;
-                    middleSecond = candidateMiddleSecond;
+                    startSecond = candidateStartSecond;
                     durationSeconds = candidateDurationSeconds;
                     break;
                 }
@@ -1340,7 +1341,7 @@ namespace SzMVC.Models
                 channelNumber,
                 rawAnimalId,
                 seizureNumber,
-                middleSecond,
+                startSecond,
                 durationSeconds,
                 notes,
                 datReference,
@@ -1354,7 +1355,7 @@ namespace SzMVC.Models
             int channelNumber,
             string rawAnimalId,
             int seizureNumber,
-            int middleSecond,
+            int startSecond,
             int durationSeconds,
             string notes,
             string datReference,
@@ -1376,7 +1377,7 @@ namespace SzMVC.Models
             if (string.IsNullOrWhiteSpace(baseFileName))
                 baseFileName = GetBaseAcqName(_acqReader.filePath);
 
-            int startSecond = Math.Max(0, middleSecond - (durationSeconds / 2));
+            startSecond = Math.Max(0, startSecond);
             int endSecond = startSecond + durationSeconds;
             string seizureFolder = GetSeizureFolder();
             string videoFile = $"{baseFileName}_{animalId}_sz{seizureNumber}.mp4";
@@ -1874,11 +1875,10 @@ namespace SzMVC.Models
                 return;
 
             string[] lines = ReadAllLinesShared(summaryPath);
-            bool containsDebugFormat = lines.Any(line =>
-                IsDebugSummaryHeader(line) ||
-                (line.Contains('\t') && !IsFinalTabDelimitedSummaryLine(line)));
+            bool containsLegacyFormat = lines.Any(line =>
+                IsDebugSummaryHeader(line) || line.Contains('\t'));
 
-            if (!containsDebugFormat)
+            if (!containsLegacyFormat)
                 return;
 
             List<string> convertedLines = new();
@@ -1917,21 +1917,6 @@ namespace SzMVC.Models
             }
 
             WriteAllLinesAtomically(summaryPath, convertedLines);
-        }
-
-        private static bool IsFinalTabDelimitedSummaryLine(string rawLine)
-        {
-            string[] parts = (rawLine ?? string.Empty).Split('\t');
-
-            return parts.Length == FinalSummaryFieldCount &&
-                   int.TryParse(parts[0].Trim(), out int channelNumber) &&
-                   channelNumber > 0 &&
-                   int.TryParse(parts[2].Trim(), out int seizureNumber) &&
-                   seizureNumber > 0 &&
-                   TryParseRecordingTime(parts[3], out _) &&
-                   int.TryParse(parts[4].Trim(), out int durationSeconds) &&
-                   durationSeconds > 0 &&
-                   !string.IsNullOrWhiteSpace(parts[6]);
         }
 
         private SeizureFileAllocation GetNextSeizureFileAllocation(
@@ -2133,6 +2118,12 @@ namespace SzMVC.Models
                 throw new InvalidOperationException("No ACQ file is open.");
         }
 
+        /// <summary>
+        /// Replaces commas so free-text fields keep their comma-separated columns.
+        /// </summary>
+        private static string NormalizeSummaryField(string? value)
+            => NormalizeSingleLine(value).Replace(',', ';');
+
         private static string NormalizeSingleLine(string? value)
         {
             if (string.IsNullOrWhiteSpace(value))
@@ -2316,7 +2307,7 @@ namespace SzMVC.Models
         /// <summary>
         /// Same columns and formatting as the normal seizure summary, except the
         /// DAT column is removed and the reviewer's initials are appended:
-        /// Channel, Animal ID, Seizure #, Middle Time, Duration, Notes, Type, User.
+        /// Channel, Animal ID, Seizure #, Start Time, Duration, Notes, Type, User.
         /// </summary>
         private static string BuildDiscrepancyLine(
             DiscrepancyCandidate candidate,
@@ -2326,14 +2317,14 @@ namespace SzMVC.Models
                 EegLabel.Sanitize(candidate.AnimalId, candidate.ChannelNumber - 1));
 
             return string.Join(
-                "\t",
+                ", ",
                 candidate.ChannelNumber.ToString(),
                 safeAnimalId,
                 candidate.SeizureNumber.ToString(),
-                FormatRecordingTime(candidate.MiddleSecond),
+                FormatRecordingTime(candidate.StartSecond),
                 candidate.DurationSeconds.ToString(),
-                NormalizeSingleLine(candidate.Notes),
-                NormalizeSingleLine(candidate.SeizureType),
+                NormalizeSummaryField(candidate.Notes),
+                NormalizeSummaryField(candidate.SeizureType),
                 user);
         }
 

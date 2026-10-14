@@ -38,6 +38,9 @@ namespace SzMVC.Models
 {
     public sealed class PlaybackService
     {
+        /// <summary>Starting window length shared by the EEG and fast detection screens.</summary>
+        public const int DefaultWindowSeconds = 120;
+
         private const double PositionEpsilon = 0.000001;
         private const double MinimumTimerIntervalMilliseconds = 10.0;
 
@@ -52,7 +55,7 @@ namespace SzMVC.Models
         /// </summary>
         private readonly Stopwatch _playbackClock = new Stopwatch();
 
-        private int _stepSeconds = 30;
+        private int _stepSeconds = DefaultWindowSeconds;
 
         /// <summary>
         /// Exact recording position paired with elapsed zero on
@@ -118,7 +121,7 @@ namespace SzMVC.Models
             }
         }
 
-        public int WindowSeconds { get; private set; } = 60;
+        public int WindowSeconds { get; private set; } = DefaultWindowSeconds;
 
         /// <summary>Start second of the EEG window currently displayed.</summary>
         public int WindowStartSecond { get; private set; }
@@ -305,12 +308,14 @@ namespace SzMVC.Models
             int oldCurrentSecond = CurrentSecond;
             WindowStartSecond = newValue;
 
-            if (IsFastMode)
+            if (IsFastMode && IsPlaying)
             {
                 // This method is called when the EEG page has actually been
                 // applied, not when its asynchronous render was merely requested.
                 // Start the configured pause now so render time cannot consume
                 // part (or all) of the page's on-screen dwell time.
+                // While paused, preserve the selected timer position instead;
+                // manual navigation may have placed it at the page's right edge.
                 bool wasPlaying = _timer.IsEnabled;
                 _playbackClock.Reset();
                 _anchorPositionSeconds = ClampPosition(newValue);

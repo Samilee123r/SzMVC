@@ -6,6 +6,15 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
+	  <AssemblyName>SzProj</AssemblyName>
+	  <Product>SzProj</Product>
+	  <Title>SzProj</Title>
+	  <Description>Video-EEG seizure review application</Description>
+	  <Company>University of Utah</Company>
+	  <Version>1.0.3</Version>
+	  <AssemblyVersion>1.0.3.0</AssemblyVersion>
+	  <FileVersion>1.0.3.0</FileVersion>
+	  <ApplicationIcon>Assets\MouseIcon2.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>
@@ -13,10 +22,23 @@
     <PackageReference Include="VideoLAN.LibVLC.Windows" Version="3.0.23.1" />
   </ItemGroup>
 
-  <ItemGroup>
-    <None Remove="Assets\LoadingRat.png" />
-    <Content Include="Assets\LoadingRat.png">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-  </ItemGroup>
+	<ItemGroup>
+		<None Remove="Assets\LoadingRat.png" />
+		<None Remove="Assets\LoadingRatStep.png" />
+		<None Remove="Tools\FFmpeg\ffmpeg.exe" />
+		<None Remove="Tools\FFmpeg\ffprobe.exe" />
+
+		<Resource Include="Assets\LoadingRat.png" />
+		<Resource Include="Assets\LoadingRatStep.png" />
+
+		<Content Include="Tools\FFmpeg\ffmpeg.exe">
+			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+			<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+		</Content>
+
+		<Content Include="Tools\FFmpeg\ffprobe.exe">
+			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+			<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+		</Content>
+	</ItemGroup>
 </Project>

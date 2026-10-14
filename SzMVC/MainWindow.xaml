@@ -1,4 +1,5 @@
 ﻿<Window x:Class="SzMVC.MainWindow"
+        x:Name="SignalWindowRoot"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:views="clr-namespace:SzMVC.Views"
@@ -311,6 +312,7 @@
             <Setter Property="ColumnHeaderStyle">
                 <Setter.Value>
                     <Style TargetType="DataGridColumnHeader">
+                        <Setter Property="FontSize" Value="15"/>
                         <Setter Property="Background" Value="{DynamicResource GridHeaderBrush}"/>
                         <Setter Property="Foreground" Value="{DynamicResource SecondaryTextBrush}"/>
                         <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
@@ -323,6 +325,7 @@
             <Setter Property="CellStyle">
                 <Setter.Value>
                     <Style TargetType="DataGridCell">
+                        <Setter Property="FontSize" Value="15"/>
                         <Setter Property="Foreground" Value="{DynamicResource PrimaryTextBrush}"/>
                         <Setter Property="BorderBrush" Value="{DynamicResource GridLineBrush}"/>
                         <Setter Property="BorderThickness" Value="0,0,1,1"/>
@@ -392,6 +395,7 @@
                     SelectionChannelIndex="{Binding SelectionChannelIndex}"
                     HighlightedChannelIndex="{Binding HighlightedChannelIndex}"
                     ChannelZoomFactors="{Binding ChannelZoomFactors}"
+                    IsAutoZoomEnabled="{Binding IsAutoZoomEnabled}"
                     ChannelVisibility="{Binding ChannelVisibility}"
                     AllowChannelOverlap="{Binding AllowChannelOverlap}"
                     UseSignalNormalization="{Binding UseSignalNormalization}"
@@ -455,11 +459,6 @@
                                                FontWeight="Bold"
                                                Foreground="{DynamicResource CyanBrush}"/>
                                 </StackPanel>
-                                <TextBlock Text="{Binding FastDetectionReviewText}"
-                                           FontSize="11"
-                                           Foreground="{DynamicResource SecondaryTextBrush}"
-                                           TextWrapping="Wrap"
-                                           Margin="0,2,20,0"/>
                                 <TextBlock Text="{Binding FastDetectionStatus}"
                                            FontSize="11"
                                            Foreground="{DynamicResource MutedTextBrush}"
@@ -481,7 +480,7 @@
                                         Style="{StaticResource DarkButtonStyle}"
                                         MinWidth="98"
                                         Height="30"
-                                        Margin="0,0,6,4"/>
+                                        Margin="0,0,32,4"/>
                                 <Button Content="Review Selected"
                                         Command="{Binding ReviewFastDetectionSelectionsCommand}"
                                         Style="{StaticResource AccentButtonStyle}"
@@ -501,14 +500,16 @@
                     <views:FastDetectionPlot
                         Snippets="{Binding FastDetectionSnippets}"
                         ChannelZoomFactors="{Binding ChannelZoomFactors}"
+                        SnippetZoomFactors="{Binding FastDetectionZoomFactors}"
+                        DisplayReferenceAmplitude="{Binding FastDetectionReferenceAmplitude}"
+                        IsAutoZoomEnabled="{Binding IsAutoZoomEnabled}"
                         IsLightMode="{Binding IsLightMode}"
                         ToggleSelectionCommand="{Binding ToggleFastDetectionSelectionCommand}"/>
                 </DockPanel>
             </Border>
         </Grid>
 
-        <!-- Candidate-review navigation appears only when the existing view model
-             places the application in selection review mode. -->
+        <!-- Keep review progress visible after the final selected detection is saved. -->
         <Border Grid.Row="1"
                 Background="{DynamicResource PanelBackgroundBrush}"
                 BorderBrush="{DynamicResource BorderBrush}"
@@ -520,13 +521,9 @@
                 <Style TargetType="Border">
                     <Setter Property="Visibility" Value="Collapsed"/>
                     <Style.Triggers>
-                        <MultiDataTrigger>
-                            <MultiDataTrigger.Conditions>
-                                <Condition Binding="{Binding IsFastDetectionMode}" Value="False"/>
-                                <Condition Binding="{Binding IsFastDetectionSelectionReviewMode}" Value="True"/>
-                            </MultiDataTrigger.Conditions>
+                        <DataTrigger Binding="{Binding ShowFastDetectionReviewProgress}" Value="True">
                             <Setter Property="Visibility" Value="Visible"/>
-                        </MultiDataTrigger>
+                        </DataTrigger>
                     </Style.Triggers>
                 </Style>
             </Border.Style>
@@ -537,14 +534,29 @@
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
 
-                <TextBlock Grid.Column="0"
-                           Text="{Binding FastDetectionReviewText}"
-                           Foreground="{DynamicResource SecondaryTextBrush}"
-                           FontSize="11"
-                           FontWeight="SemiBold"
-                           TextTrimming="CharacterEllipsis"
-                           VerticalAlignment="Center"
-                           Margin="4,0,12,0"/>
+                <StackPanel Grid.Column="0" Margin="4,0,12,0" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding FastDetectionReviewText}"
+                               Foreground="{DynamicResource CyanBrush}"
+                               FontFamily="Consolas"
+                               FontSize="36"
+                               FontWeight="Bold"/>
+                    <TextBlock Text="Finished Fast Detection!"
+                               Foreground="{DynamicResource AccentLightBrush}"
+                               FontSize="20"
+                               FontWeight="Bold"
+                               TextWrapping="Wrap">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsFastDetectionReviewFinished}" Value="True">
+                                        <Setter Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                </StackPanel>
 
                 <WrapPanel Grid.Column="1"
                            Orientation="Horizontal"
@@ -635,13 +647,6 @@
                     <StackPanel Grid.Column="0"
                                 Orientation="Horizontal"
                                 HorizontalAlignment="Left">
-                        <ToggleButton Content="{Binding SixtyHzSuppressorText}"
-                                      IsChecked="{Binding IsSixtyHzSuppressorEnabled, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                      Style="{StaticResource DarkToggleButtonStyle}"
-                                      Width="142"
-                                      Height="32"
-                                      Margin="0,0,6,0"/>
-
                         <Button Content="{Binding SeizureCaptureModeText}"
                                 Command="{Binding ToggleSeizureCaptureModeCommand}"
                                 ToolTip="Turn on, then click and drag across one EEG channel."
@@ -663,7 +668,7 @@
                                 HorizontalAlignment="Center">
                         <Button Content="|◀  Skip Back"
                                 Command="{Binding SkipBackwardCommand}"
-                                ToolTip="Left Arrow in normal or paused mode"
+                                ToolTip="Pause and place the timer at the right edge. Press again to move back a full window. Left Arrow in normal or paused mode."
                                 Style="{StaticResource DarkButtonStyle}"
                                 MinWidth="92"
                                 Height="32"
@@ -679,7 +684,7 @@
 
                         <Button Content="Skip Forward  ▶|"
                                 Command="{Binding SkipForwardCommand}"
-                                ToolTip="Right Arrow in normal or paused mode"
+                                ToolTip="Pause and place the timer at the left edge. Press again to move forward a full window. Right Arrow in normal or paused mode."
                                 Style="{StaticResource DarkButtonStyle}"
                                 MinWidth="100"
                                 Height="32"/>
@@ -688,14 +693,6 @@
                     <StackPanel Grid.Column="2"
                                 Orientation="Horizontal"
                                 HorizontalAlignment="Right">
-                        <Button Content="Hotkey Help"
-                                Click="HotkeyHelp_Click"
-                                ToolTip="Show keyboard shortcuts."
-                                Style="{StaticResource DarkButtonStyle}"
-                                MinWidth="84"
-                                Height="32"
-                                Margin="6,0,0,0"/>
-
                         <Button Content="{Binding SpectrogramButtonText}"
                                 Command="{Binding ToggleSpectrogramCommand}"
                                 ToolTip="Click once, then click the EEG channel whose row should show a MATLAB-jet spectrogram. The heat map uses only the current view window."
@@ -720,9 +717,11 @@
                                     BorderBrush="{DynamicResource BorderStrongBrush}"
                                     BorderThickness="1"
                                     CornerRadius="4"
-                                    Padding="10"
-                                    Width="760"
-                                    MaxHeight="320">
+                                    Padding="14"
+                                    Width="1100"
+                                    MaxWidth="{Binding ActualWidth, ElementName=SignalWindowRoot}"
+                                    MinHeight="230"
+                                    MaxHeight="480">
                                 <Border.Effect>
                                     <DropShadowEffect Color="#000000"
                                                       BlurRadius="16"
@@ -732,26 +731,28 @@
 
                                 <DockPanel LastChildFill="True">
                                     <Grid DockPanel.Dock="Top" Margin="0,0,0,8">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto"/>
+                                            <RowDefinition Height="Auto"/>
+                                        </Grid.RowDefinitions>
 
-                                        <StackPanel Grid.Column="0"
+                                        <StackPanel Grid.Row="0"
                                                     Orientation="Vertical"
-                                                    Margin="0,0,12,0">
+                                                    Margin="0,0,0,12">
                                             <TextBlock Text="{Binding SavedSeizureReviewStatus}"
                                                        Foreground="{DynamicResource PrimaryTextBrush}"
                                                        FontWeight="SemiBold"
-                                                       FontSize="13"/>
+                                                       FontSize="21"
+                                                       TextWrapping="Wrap"/>
                                             <TextBlock Text="Double-click a row to open it. Use Ctrl or Shift to select multiple rows for deletion."
-                                                       FontSize="10"
+                                                       FontSize="15"
                                                        Foreground="{DynamicResource SecondaryTextBrush}"
                                                        TextWrapping="Wrap"
                                                        Margin="0,2,0,0"/>
                                         </StackPanel>
 
-                                        <StackPanel Grid.Column="1"
+                                        <StackPanel Grid.Row="1"
+                                                    HorizontalAlignment="Right"
                                                     Orientation="Horizontal"
                                                     VerticalAlignment="Center">
                                             <Button x:Name="OpenSavedSeizureButton"
@@ -760,15 +761,17 @@
                                                     Tag="{Binding ElementName=SavedSeizuresGrid}"
                                                     Style="{StaticResource AccentButtonStyle}"
                                                     IsEnabled="False"
-                                                    MinWidth="105"
-                                                    Height="29"
+                                                    MinWidth="150"
+                                                    Height="38"
+                                                    FontSize="15"
                                                     Margin="0,0,6,0"/>
                                             <Button Content="Delete Selected"
                                                     Click="DeleteSavedSeizures_Click"
                                                     Tag="{Binding ElementName=SavedSeizuresGrid}"
                                                     Style="{StaticResource DarkButtonStyle}"
-                                                    MinWidth="110"
-                                                    Height="29"/>
+                                                    MinWidth="150"
+                                                    Height="38"
+                                                    FontSize="15"/>
                                         </StackPanel>
                                     </Grid>
 
@@ -785,20 +788,22 @@
                                               MouseDoubleClick="SavedSeizuresGrid_MouseDoubleClick"
                                               GridLinesVisibility="All"
                                               HorizontalScrollBarVisibility="Auto"
-                                              VerticalScrollBarVisibility="Auto"
+                                              VerticalScrollBarVisibility="Visible"
                                               EnableRowVirtualization="True"
                                               FontFamily="Consolas"
-                                              FontSize="11"
+                                              FontSize="15"
+                                              RowHeight="38"
+                                              ColumnHeaderHeight="42"
                                               Style="{StaticResource DarkDataGridStyle}">
                                         <DataGrid.Columns>
-                                            <DataGridTextColumn Header="#" Binding="{Binding DisplayIndex}" Width="40" IsReadOnly="True"/>
-                                            <DataGridTextColumn Header="Animal ID" Binding="{Binding AnimalId}" Width="90"/>
-                                            <DataGridTextColumn Header="Seizure #" Binding="{Binding SeizureNumber}" Width="80"/>
-                                            <DataGridTextColumn Header="Start Second" Binding="{Binding StartSecond}" Width="95"/>
-                                            <DataGridTextColumn Header="End Second" Binding="{Binding EndSecond}" Width="90"/>
-                                            <DataGridTextColumn Header="Duration Seconds" Binding="{Binding DurationSeconds}" Width="125"/>
-                                            <DataGridTextColumn Header="Seizure Type" Binding="{Binding SeizureType}" Width="110"/>
-                                            <DataGridTextColumn Header="Notes" Binding="{Binding Notes}" Width="*"/>
+                                            <DataGridTextColumn Header="#" Binding="{Binding DisplayIndex}" Width="50" IsReadOnly="True"/>
+                                            <DataGridTextColumn Header="Animal ID" Binding="{Binding AnimalId}" Width="110"/>
+                                            <DataGridTextColumn Header="Seizure #" Binding="{Binding SeizureNumber}" Width="100"/>
+                                            <DataGridTextColumn Header="Start Second" Binding="{Binding StartSecond}" Width="120"/>
+                                            <DataGridTextColumn Header="End Second" Binding="{Binding EndSecond}" Width="110"/>
+                                            <DataGridTextColumn Header="Duration Seconds" Binding="{Binding DurationSeconds}" Width="175"/>
+                                            <DataGridTextColumn Header="Seizure Type" Binding="{Binding SeizureType}" Width="130"/>
+                                            <DataGridTextColumn Header="Notes" Binding="{Binding Notes}" Width="*" MinWidth="160"/>
                                         </DataGrid.Columns>
                                     </DataGrid>
                                 </DockPanel>

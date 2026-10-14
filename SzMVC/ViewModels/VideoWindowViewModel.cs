@@ -140,6 +140,8 @@ namespace SzMVC.ViewModels
         private double[][] hourlyAutoZoomFactors = Array.Empty<double[]>();
         private bool isAutoZoomEnabled;
         private bool isLightMode;
+        private bool isFastDetectionActive;
+        private bool isHotkeyHelpOpen;
         private int activeAutoZoomHourIndex = -1;
         private string? initializedAcqPath;
 
@@ -181,6 +183,30 @@ namespace SzMVC.ViewModels
         public ObservableCollection<ChannelZoomSetting> ChannelZoomSettings { get; } = new();
 
         public ICommand FastDetectionCommand { get; }
+
+        /// <summary>Disables entry while the fast-detection list or selected-event review is displayed.</summary>
+        public bool IsFastDetectionActive
+        {
+            get => isFastDetectionActive;
+            set
+            {
+                if (SetProperty(ref isFastDetectionActive, value))
+                    CommandManager.InvalidateRequerySuggested();
+            }
+        }
+
+        /// <summary>Tracks the help window's lifetime so its button is disabled until the window closes.</summary>
+        public bool IsHotkeyHelpOpen
+        {
+            get => isHotkeyHelpOpen;
+            set
+            {
+                if (SetProperty(ref isHotkeyHelpOpen, value))
+                    OnPropertyChanged(nameof(CanOpenHotkeyHelp));
+            }
+        }
+
+        public bool CanOpenHotkeyHelp => !IsHotkeyHelpOpen;
 
         public ICommand ScreenSwapCommand { get; }
 
@@ -342,7 +368,7 @@ namespace SzMVC.ViewModels
             this.playback = playback ?? throw new ArgumentNullException(nameof(playback));
             screenChangeDelaySeconds = this.playback.ScreenChangeDelaySeconds;
             windowSecondsSetting = this.playback.WindowSeconds;
-            FastDetectionCommand = new RelayCommand(() => FastDetectionRequested?.Invoke());
+            FastDetectionCommand = new RelayCommand(RequestFastDetection, () => !IsFastDetectionActive);
             ScreenSwapCommand = new RelayCommand(() => ScreenSwapRequested?.Invoke());
             ToggleThemeCommand = new RelayCommand(() => IsLightMode = !IsLightMode);
             ToggleChannelOverlapCommand = new RelayCommand(() => AllowChannelOverlap = !AllowChannelOverlap);
@@ -389,6 +415,13 @@ namespace SzMVC.ViewModels
 
                 SpeedChanged?.Invoke();
             };
+        }
+
+        /// <summary>Starts fast detection only when its list and review screens are closed.</summary>
+        private void RequestFastDetection()
+        {
+            if (!IsFastDetectionActive)
+                FastDetectionRequested?.Invoke();
         }
 
         public void Initialize(string acqPath)

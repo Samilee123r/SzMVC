@@ -1,16 +1,8 @@
-IHK differences - ignore for now 
-
-complete not completed
-
-scroll wheel test
-
-swap screen test 
-
-options to not save video when selecting a seizure
-
-recording day selection buttons meh
-
-load screen rat meh
+auto cursor into the sz capture box
+forward selected fast det option with page up and down since arrow keys are taken
+zoom hot key
+Find way to load videos faster
+find way to make the whole application faster
 
 
 

@@ -1185,19 +1185,24 @@ namespace SzMVC.Views
 
                 ReviewSessionState reviewState = new ReviewSessionService(acqPath).Load(0);
                 double completePercent = NormalizePercent(reviewState.CompletePercent);
-                bool isFullyComplete = completePercent >= 99.999;
-                string reviewText = isFullyComplete
-                    ? "Seizure file • 100% complete"
-                    : $"Seizure file • {completePercent.ToString("0.#", CultureInfo.InvariantCulture)}% complete";
+                // Use the service's completion decision, just like File Review
+                // Status. A separate browser cutoff previously left 99.9% red.
+                bool isCompleted = reviewState.IsCompleted;
+
+                // Do not round 98.999% up to 99%, or 99.999% up to 100%.
+                // This affects the label only; the saved progress is unchanged.
+                double displayPercent = Math.Floor(completePercent * 100.0) / 100.0;
+                string percentText = displayPercent.ToString("0.##", CultureInfo.InvariantCulture);
+                string reviewText = $"Seizure file • {percentText}% complete";
 
                 return BrowserNode.CreateRecordingDay(
                     folder,
                     folderName,
                     acqPath,
                     reviewText,
-                    isFullyComplete ? CompleteDotBrush : IncompleteDotBrush,
-                    isFullyComplete ? CompleteTextBrush : IncompleteTextBrush,
-                    $"{folder}\nACQ: {Path.GetFileName(acqPath)}\nSeizure file: {Path.GetFileName(currentSummaryPath)}\nReview: {completePercent.ToString("0.#", CultureInfo.InvariantCulture)}%");
+                    isCompleted ? CompleteDotBrush : IncompleteDotBrush,
+                    isCompleted ? CompleteTextBrush : IncompleteTextBrush,
+                    $"{folder}\nACQ: {Path.GetFileName(acqPath)}\nSeizure file: {Path.GetFileName(currentSummaryPath)}\nReview: {percentText}%");
             }
             catch (Exception ex)
             {

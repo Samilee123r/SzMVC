@@ -29,8 +29,8 @@ namespace SzMVC.Views
 {
     public partial class FastDetectionPlot : UserControl
     {
-        private const double LabelColumnWidth = 135;
-        private const double AmplitudeScale = 0.42;
+        private const double LabelColumnWidth = 180;
+        private const double AutoZoomReferenceFactor = 1.5;
 
         private static readonly System.Windows.Media.Brush DarkPlotSurfaceBrush = CreateFrozenBrush(Color.FromRgb(0x0C, 0x12, 0x20));
         private static readonly System.Windows.Media.Brush LightPlotSurfaceBrush = CreateFrozenBrush(Colors.White);
@@ -72,6 +72,25 @@ namespace SzMVC.Views
                 typeof(FastDetectionPlot),
                 new PropertyMetadata(Array.Empty<double>(), OnPlotDataChanged));
 
+        public static readonly DependencyProperty SnippetZoomFactorsProperty =
+            DependencyProperty.Register(
+                nameof(SnippetZoomFactors),
+                typeof(double[]),
+                typeof(FastDetectionPlot),
+                new PropertyMetadata(Array.Empty<double>(), OnPlotDataChanged));
+
+        public static readonly DependencyProperty DisplayReferenceAmplitudeProperty =
+            DependencyProperty.Register(
+                nameof(DisplayReferenceAmplitude),
+                typeof(double),
+                typeof(FastDetectionPlot),
+                new PropertyMetadata(1.0, OnPlotDataChanged));
+
+        public static readonly DependencyProperty IsAutoZoomEnabledProperty =
+            DependencyProperty.Register(
+                nameof(IsAutoZoomEnabled), typeof(bool), typeof(FastDetectionPlot),
+                new PropertyMetadata(false, OnPlotDataChanged));
+
         public static readonly DependencyProperty ToggleSelectionCommandProperty =
             DependencyProperty.Register(
                 nameof(ToggleSelectionCommand),
@@ -94,6 +113,32 @@ namespace SzMVC.Views
         {
             get => (double[])GetValue(ChannelZoomFactorsProperty);
             set => SetValue(ChannelZoomFactorsProperty, value);
+        }
+
+        /// <summary>
+        /// One zoom factor per displayed row, allowing detections from different
+        /// hours on the same page to use their own automatic scale.
+        /// </summary>
+        public double[] SnippetZoomFactors
+        {
+            get => (double[])GetValue(SnippetZoomFactorsProperty);
+            set => SetValue(SnippetZoomFactorsProperty, value);
+        }
+
+        /// <summary>
+        /// Recording-wide raw amplitude reference shared with the normal EEG plot.
+        /// </summary>
+        public double DisplayReferenceAmplitude
+        {
+            get => (double)GetValue(DisplayReferenceAmplitudeProperty);
+            set => SetValue(DisplayReferenceAmplitudeProperty, value);
+        }
+
+        /// <summary>Fits visible peaks within the row only while automatic zoom is enabled.</summary>
+        public bool IsAutoZoomEnabled
+        {
+            get => (bool)GetValue(IsAutoZoomEnabledProperty);
+            set => SetValue(IsAutoZoomEnabledProperty, value);
         }
 
         public ICommand? ToggleSelectionCommand
@@ -191,7 +236,7 @@ namespace SzMVC.Views
                 DrawRowBackground(snippet, i, rowTop, canvasWidth, rowHeight);
                 DrawRowDivider(rowTop, canvasWidth);
                 DrawSnippetLabel(snippet, rowTop, rowHeight);
-                DrawTrace(snippet, rowCenter, rowHeight, plotWidth);
+                DrawTrace(snippet, i, rowCenter, rowHeight, plotWidth);
             }
         }
 
@@ -232,9 +277,10 @@ namespace SzMVC.Views
             });
         }
 
+        /// <summary>Shows the channel, displayed time range, and selection status centered within the row.</summary>
         private void DrawSnippetLabel(FastDetectionSnippet snippet, double rowTop, double traceHeight)
         {
-            string labelText = snippet.StackedDisplayText;
+            string labelText = $"{snippet.StackedDisplayText}\n{snippet.StartSecond}-{snippet.EndSecond} seconds";
 
             if (snippet.IsTemporarilySelected)
                 labelText += "\nTEMP SELECTED";
@@ -247,108 +293,60 @@ namespace SzMVC.Views
                 FontWeight = FontWeights.Bold,
                 Foreground = snippet.IsTemporarilySelected ? SelectedTextBrush : BrightTextBrush,
                 Width = LabelColumnWidth - 10,
-                TextWrapping = TextWrapping.Wrap
+                TextWrapping = TextWrapping.Wrap,
+                IsHitTestVisible = false
             };
 
+            label.Measure(new System.Windows.Size(label.Width, double.PositiveInfinity));
             Canvas.SetLeft(label, 8);
-            Canvas.SetTop(label, rowTop + Math.Max(2, traceHeight / 2.0 - 28));
+            Canvas.SetTop(label, rowTop + Math.Max(2, (traceHeight - label.DesiredSize.Height) / 2.0));
             PlotCanvas.Children.Add(label);
         }
 
-        private void DrawTrace(FastDetectionSnippet snippet, double rowCenter, double rowHeight, double plotWidth)
+        /// <summary>
+        /// Centers raw samples and applies the normal EEG amplitude scale. Dense
+        /// snippets connect their first, minimum, maximum, and last samples in
+        /// time order, so peaks remain visible without gaps between columns.
+        /// Automatic zoom fits the full displayed peak inside its row.
+        /// </summary>
+        private void DrawTrace(FastDetectionSnippet snippet, int snippetIndex, double rowCenter, double rowHeight, double plotWidth)
         {
             int[] samples = snippet.Samples;
             if (samples == null || samples.Length == 0)
                 return;
 
-            double zoomFactor = GetChannelZoomFactor(snippet.ChannelIndex);
+            double zoomFactor = GetSnippetZoomFactor(snippetIndex, snippet.ChannelIndex);
             double rowTop = rowCenter - rowHeight / 2.0;
             double rowBottom = rowTop + rowHeight;
+            double usableHalfHeight = Math.Max(1.0, rowHeight / 2.0 - 1.0);
+            double reference = DisplayReferenceAmplitude;
 
-            int min = samples[0];
-            int max = samples[0];
+            if (double.IsNaN(reference) || double.IsInfinity(reference) || reference < 1.0)
+                reference = 1.0;
 
-            foreach (int value in samples)
+            // Center only the displayed values. Double arithmetic also handles
+            // saturated Int32 samples without subtraction/range overflow.
+            double mean = 0.0;
+            int minimum = samples[0];
+            int maximum = samples[0];
+            for (int i = 0; i < samples.Length; i++)
             {
-                if (value < min) min = value;
-                if (value > max) max = value;
+                mean += (samples[i] - mean) / (i + 1.0);
+                if (samples[i] < minimum) minimum = samples[i];
+                if (samples[i] > maximum) maximum = samples[i];
             }
 
-            // Use long/double arithmetic, matching EEGPlot. For saturated or
-            // near-full-scale Int32 data, max - min and sample - min can exceed
-            // int.MaxValue and wrap to negative values, which draws nonsense traces.
-            long range = (long)max - min;
-            bool flat = range == 0;
+            if (IsAutoZoomEnabled)
+                zoomFactor = EegTraceRenderer.LimitAutoZoom(zoomFactor, reference, mean, minimum, maximum);
 
             double ToY(int sample)
             {
-                double normalized = flat ? 0.0 : (sample - (double)min) / range - 0.5;
-                double y = rowCenter - normalized * rowHeight * AmplitudeScale * zoomFactor;
+                double centeredValue = (sample - mean) / reference;
+                double y = rowCenter - centeredValue * usableHalfHeight * zoomFactor / AutoZoomReferenceFactor;
                 return Math.Max(rowTop + 1, Math.Min(rowBottom - 1, y));
             }
 
-            int visibleColumns = Math.Max(2, (int)Math.Ceiling(plotWidth));
-
-            StreamGeometry geometry = new StreamGeometry();
-            using (StreamGeometryContext context = geometry.Open())
-            {
-                if (samples.Length > visibleColumns * 2)
-                {
-                    int columnCount = Math.Min(visibleColumns, samples.Length);
-
-                    int BucketAverage(int start, int end)
-                    {
-                        if (end <= start)
-                            end = Math.Min(samples.Length, start + 1);
-
-                        long sum = 0;
-                        int count = 0;
-
-                        for (int i = start; i < end; i++)
-                        {
-                            sum += samples[i];
-                            count++;
-                        }
-
-                        return count > 0 ? (int)(sum / count) : samples[start];
-                    }
-
-                    int firstEnd = Math.Max(1, samples.Length / columnCount);
-                    context.BeginFigure(
-                        new Point(LabelColumnWidth, ToY(BucketAverage(0, firstEnd))),
-                        isFilled: false,
-                        isClosed: false);
-
-                    for (int column = 1; column < columnCount; column++)
-                    {
-                        int start = (int)((long)column * samples.Length / columnCount);
-                        int end = (int)((long)(column + 1) * samples.Length / columnCount);
-
-                        double x = LabelColumnWidth +
-                                   column / (double)Math.Max(1, columnCount - 1) * plotWidth;
-
-                        context.LineTo(
-                            new Point(x, ToY(BucketAverage(start, end))),
-                            isStroked: true,
-                            isSmoothJoin: false);
-                    }
-                }
-                else
-                {
-                    double xStep = plotWidth / Math.Max(1, samples.Length - 1);
-                    context.BeginFigure(new Point(LabelColumnWidth, ToY(samples[0])), isFilled: false, isClosed: false);
-
-                    for (int sampleIndex = 1; sampleIndex < samples.Length; sampleIndex++)
-                    {
-                        context.LineTo(
-                            new Point(LabelColumnWidth + sampleIndex * xStep, ToY(samples[sampleIndex])),
-                            isStroked: true,
-                            isSmoothJoin: false);
-                    }
-                }
-            }
-
-            geometry.Freeze();
+            StreamGeometry geometry = EegTraceRenderer.CreateGeometry(samples, LabelColumnWidth, plotWidth, ToY);
 
             PlotCanvas.Children.Add(new Path
             {
@@ -369,21 +367,25 @@ namespace SzMVC.Views
             return brush;
         }
 
-        private double GetChannelZoomFactor(int channelIndex)
+        /// <summary>
+        /// Prefers the row-specific automatic/manual factor supplied by the view
+        /// model. The channel factors remain a fallback; neither path caps auto zoom.
+        /// </summary>
+        private double GetSnippetZoomFactor(int snippetIndex, int channelIndex)
         {
-            double[] factors = ChannelZoomFactors;
+            double[] snippetFactors = SnippetZoomFactors;
+            double[] channelFactors = ChannelZoomFactors;
+            double factor = AutoZoomReferenceFactor;
 
-            if (factors == null || channelIndex < 0 || channelIndex >= factors.Length)
-                return 1.0;
-
-            double factor = factors[channelIndex];
+            if (snippetFactors != null && snippetIndex >= 0 && snippetIndex < snippetFactors.Length)
+                factor = snippetFactors[snippetIndex];
+            else if (channelFactors != null && channelIndex >= 0 && channelIndex < channelFactors.Length)
+                factor = channelFactors[channelIndex];
 
             if (double.IsNaN(factor) || double.IsInfinity(factor))
-                return 1.0;
+                return AutoZoomReferenceFactor;
 
-            return Math.Max(
-                ChannelZoomSetting.MinimumZoomFactor,
-                Math.Min(ChannelZoomSetting.ManualMaximumZoomFactor, factor));
+            return Math.Max(ChannelZoomSetting.MinimumZoomFactor, factor);
         }
     }
 }

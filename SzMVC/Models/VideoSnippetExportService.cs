@@ -26,7 +26,7 @@ namespace SzMVC.Models
 {
     public static class VideoSnippetExportService
     {
-        public const double DefaultDurationWarningThresholdSeconds = 2.0;
+        public const double DefaultDurationWarningThresholdSeconds = 3.0;
 
         private const int MaximumTimelineCacheEntries = 256;
         private const int MaximumDurationCacheEntries = 4096;

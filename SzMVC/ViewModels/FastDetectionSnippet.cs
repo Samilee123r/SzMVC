@@ -24,9 +24,9 @@ namespace SzMVC.ViewModels
         public int[] Samples { get; }
         public bool IsTemporarilySelected { get; }
 
-        public string DisplayText => $"Ch {ChannelNumber} ({ChannelLabel})  middle {MiddleSecond}s";
+        public string DisplayText => $"Ch {ChannelNumber} ({ChannelLabel})";
 
-        public string StackedDisplayText => $"Ch {ChannelNumber} ({ChannelLabel})\nMiddle: {MiddleSecond}s";
+        public string StackedDisplayText => DisplayText;
 
         public string TemporarySelectionText => IsTemporarilySelected
             ? "TEMP SELECTED"

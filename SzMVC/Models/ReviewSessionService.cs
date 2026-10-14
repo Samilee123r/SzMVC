@@ -158,12 +158,12 @@ namespace SzMVC.Models
         public ReviewSessionState MarkCompleted(string initials, int currentSecond, int durationSeconds)
             => MarkProgress(initials, currentSecond, durationSeconds, forceCompleted: true);
 
+        /// <summary>Uses the same 99% completion threshold for every recording, including browser lookups without a duration.</summary>
         public static double GetCompletionPercentThreshold(int durationSeconds)
         {
-            // Completion is represented explicitly as 100% in the settings
-            // file. The playback layer can decide when to call MarkCompleted,
-            // but a stored value below 100 must remain resumable.
-            return 100.0;
+            // Keep the saved percentage intact. Reaching 99% is sufficient for
+            // completed status; an explicit MarkCompleted still records 100%.
+            return 99.0;
         }
 
         private void Save(ReviewSessionState state)
@@ -498,7 +498,9 @@ namespace SzMVC.Models
             // The completed indicator depends only on the saved Complete percentage.
             // It must not depend on whether the user chose Resume, Start From Beginning,
             // or the current playback position.
-            return completePercent >= GetCompletionPercentThreshold(durationSeconds);
+            return !double.IsNaN(completePercent) &&
+                   !double.IsInfinity(completePercent) &&
+                   completePercent >= GetCompletionPercentThreshold(durationSeconds);
         }
 
         private static double GetProgressPercent(int currentSecond, int durationSeconds)

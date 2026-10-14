@@ -125,6 +125,30 @@ namespace SzMVC.Views
             Closed += OnClosed;
         }
 
+        /// <summary>
+        /// Starts the confirmation flow for opening a new recording.
+        /// </summary>
+        private void OpenNewFile_Click(object sender, RoutedEventArgs e)
+        {
+            if (isClosed)
+                return;
+
+            if (global::System.Windows.Application.Current is global::SzMVC.App app)
+                app.OpenNewFile(this);
+        }
+
+        /// <summary>
+        /// Shows the shared shortcut help on the video window's monitor.
+        /// </summary>
+        private void HotkeyHelp_Click(object sender, RoutedEventArgs e)
+        {
+            if (!isClosed &&
+                global::System.Windows.Application.Current.MainWindow is global::SzMVC.MainWindow mainWindow)
+            {
+                mainWindow.ShowHotkeyHelp(this);
+            }
+        }
+
         private void OnLoaded(object sender, RoutedEventArgs e)
         {
             if (isClosed || DataContext is not VideoWindowViewModel vm)

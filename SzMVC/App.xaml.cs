@@ -119,14 +119,46 @@ namespace SzMVC
         }
 
         /// <summary>
-        /// Called by MainWindow when startup fails after its constructor has already
-        /// returned, for example when the video window cannot finish its first render.
-        /// Closes the half-prepared workspace and shows the recording browser again.
+        /// Asks before closing the current recording and reopening the original
+        /// file browser. Declining leaves both recording windows open.
+        /// </summary>
+        internal void OpenNewFile(Window owner)
+        {
+            if (isReturningToRecordingBrowser || this.MainWindow is not SzMainWindow currentWindow)
+                return;
+
+            MessageBoxResult choice = WpfMessageBox.Show(
+                owner,
+                "Close the current recording and return to the file browser?",
+                "Open New File",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question,
+                MessageBoxResult.No);
+
+            if (choice != MessageBoxResult.Yes)
+                return;
+
+            CloseWorkspaceAndOpenBrowser(currentWindow, null);
+        }
+
+        /// <summary>
+        /// Reports a real startup failure and returns to the recording browser.
+        /// Normal file changes use OpenNewFile instead.
         /// </summary>
         internal void ReturnToRecordingBrowser(SzMainWindow failedWindow, string message)
         {
-            if (failedWindow == null)
-                throw new ArgumentNullException(nameof(failedWindow));
+            CloseWorkspaceAndOpenBrowser(failedWindow, message);
+        }
+
+        /// <summary>
+        /// Closes both recording windows without shutting down the application,
+        /// then opens the initial browser. Only a supplied error message produces
+        /// an error dialog. The existing save-in-progress guard can cancel closing.
+        /// </summary>
+        private void CloseWorkspaceAndOpenBrowser(SzMainWindow currentWindow, string? errorMessage)
+        {
+            if (currentWindow == null)
+                throw new ArgumentNullException(nameof(currentWindow));
 
             if (isReturningToRecordingBrowser)
                 return;
@@ -138,41 +170,46 @@ namespace SzMVC
 
             try
             {
-                failedWindow.Close();
+                currentWindow.Close();
             }
             catch (InvalidOperationException ex)
             {
-                Trace.TraceWarning($"Could not close the window from a failed startup: {ex.Message}");
+                Trace.TraceWarning($"Could not close the current recording: {ex.Message}");
             }
 
-            if (failedWindow.IsVisible)
+            if (currentWindow.IsVisible)
             {
                 // The close was cancelled (MainWindow cancels while a seizure save is
                 // running). Keep the workspace and restore normal shutdown behavior.
-                this.MainWindow = failedWindow;
+                this.MainWindow = currentWindow;
                 ShutdownMode = ShutdownMode.OnMainWindowClose;
                 isReturningToRecordingBrowser = false;
 
-                WpfMessageBox.Show(
-                    failedWindow,
-                    message,
-                    "Startup Error",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Error);
+                if (!string.IsNullOrWhiteSpace(errorMessage))
+                {
+                    WpfMessageBox.Show(
+                        currentWindow,
+                        errorMessage,
+                        "Startup Error",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Error);
+                }
                 return;
             }
 
-            if (ReferenceEquals(this.MainWindow, failedWindow))
+            if (ReferenceEquals(this.MainWindow, currentWindow))
                 this.MainWindow = null;
 
             // Show the browser once the closed windows have finished tearing down,
-            // and outside the failed window's own startup method.
+            // and outside the current window's event handler.
             Dispatcher.BeginInvoke(
                 DispatcherPriority.ApplicationIdle,
                 new Action(() =>
                 {
                     isReturningToRecordingBrowser = false;
-                    ShowStartupFailure(message);
+                    if (!string.IsNullOrWhiteSpace(errorMessage))
+                        ShowStartupFailure(errorMessage);
+
                     OpenRecordingFromBrowser();
                 }));
         }

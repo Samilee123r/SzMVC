@@ -50,6 +50,11 @@ namespace SzMVC.ViewModels
 
         private bool _isSeizureCaptureMode;
 
+        private bool _isSeizureDetailsOpen;
+
+        /// <summary>Keeps the selected EEG page visible while its video continues playing.</summary>
+        private bool IsCaptureWindowLocked => _pendingCaptureStart != null || _isSeizureDetailsOpen;
+
         private bool _isSpectrogramChannelSelectionMode;
 
         private bool _isLightMode;
@@ -93,6 +98,8 @@ namespace SzMVC.ViewModels
         private double[][] _hourlyAutoZoomFactors = Array.Empty<double[]>();
         private double _autoZoomDisplayReferenceAmplitude = 1.0;
         private string? _initializedAcqPath;
+        private bool _isSessionClosed;
+        private bool _isAutoZoomEnabled;
 
         /// <summary>
         /// Start second and length of the EEG window most recently requested
@@ -104,14 +111,18 @@ namespace SzMVC.ViewModels
         private int _targetWindowStart;
         private int _targetWindowSeconds;
 
+        /// <summary>The last plot click, retained until navigation so video playback cannot shift its alignment.</summary>
+        private int? _selectedNavigationSecond;
+
         private const int MaxCachedWindows = 8;
         private const int DiskRenderDebounceMilliseconds = 35;
         private const int MemoryRenderDebounceMilliseconds = 8;
         private const int FastDetectionSnippetsPerPage = 6;
-        private const int FastDetectionSnippetWindowSeconds = 8;
+        // The display window is adjustable; quick-save retains its existing event length.
+        private const int FastDetectionSavedSnippetSeconds = 8;
         private const double DefaultChannelZoomFactor = 1.5;
         private const double AutoZoomReferenceFactor = 1.5;
-        private const double AutoZoomTargetFillFraction = 0.95;
+        private const double AutoZoomTargetFillFraction = 0.90;
         private const double AutoZoomRmsArtifactLimitMultiplier = 6.0;
 
         // Display-filter settings. The existing suppressor toggle enables this
@@ -127,11 +138,14 @@ namespace SzMVC.ViewModels
         private const int FftTwiddleReseedInterval = 256;
 
         private readonly List<FastDetectionRecord> _fastDetectionRecords = new();
+        private FastDetectionRecord[] _visibleFastDetectionRecords = Array.Empty<FastDetectionRecord>();
         private readonly HashSet<int> _temporaryFastDetectionSelectionIds = new();
         private int _fastDetectionPageIndex;
         private bool _isFastDetectionMode;
         private bool _isFastDetectionSelectionReviewMode;
         private int _fastDetectionReviewIndex;
+        private readonly HashSet<int> _fastDetectionReviewSelectionIds = new();
+        private readonly HashSet<int> _visitedFastDetectionReviewIds = new();
         private FastDetectionSnippet[] _fastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
         private string _fastDetectionStatus = string.Empty;
         private string _fastDetectionReviewStatus = string.Empty;
@@ -457,13 +471,44 @@ namespace SzMVC.ViewModels
         public bool IsFastDetectionMode
         {
             get => _isFastDetectionMode;
-            private set => SetProperty(ref _isFastDetectionMode, value);
+            private set
+            {
+                if (SetProperty(ref _isFastDetectionMode, value))
+                    RaiseFastDetectionSelectionPropertiesChanged();
+            }
         }
 
         public FastDetectionSnippet[] FastDetectionSnippets
         {
             get => _fastDetectionSnippets;
-            private set => SetProperty(ref _fastDetectionSnippets, value);
+            private set
+            {
+                if (SetProperty(ref _fastDetectionSnippets, value))
+                    OnPropertyChanged(nameof(FastDetectionZoomFactors));
+            }
+        }
+
+        /// <summary>
+        /// Uses the same recording-wide amplitude reference as the normal EEG plot.
+        /// </summary>
+        public double FastDetectionReferenceAmplitude => Math.Max(1.0, _autoZoomDisplayReferenceAmplitude);
+
+        /// <summary>
+        /// Supplies one display factor per snippet. Automatic factors use each
+        /// detection's physical channel and hour, independently of the paused
+        /// playback position. Manual factors follow the channel sliders.
+        /// </summary>
+        public double[] FastDetectionZoomFactors
+        {
+            get
+            {
+                double[] factors = new double[FastDetectionSnippets.Length];
+
+                for (int i = 0; i < factors.Length; i++)
+                    factors[i] = GetFastDetectionZoomFactor(FastDetectionSnippets[i]);
+
+                return factors;
+            }
         }
 
         public string FastDetectionScreenTitle => "Fast Detection";
@@ -475,7 +520,10 @@ namespace SzMVC.ViewModels
                 if (_fastDetectionRecords.Count == 0)
                     return "No detections loaded.";
 
-                return $"Page {_fastDetectionPageIndex + 1} of {GetFastDetectionPageCount()} ({_fastDetectionRecords.Count} detections)";
+                if (_visibleFastDetectionRecords.Length == 0)
+                    return "No detections for the checked channels.";
+
+                return $"Page {_fastDetectionPageIndex + 1} of {GetFastDetectionPageCount()} ({_visibleFastDetectionRecords.Length} detections)";
             }
         }
 
@@ -495,7 +543,8 @@ namespace SzMVC.ViewModels
             }
         }
 
-        public int FastDetectionSelectedCount => _temporaryFastDetectionSelectionIds.Count;
+        public int FastDetectionSelectedCount => _visibleFastDetectionRecords.Count(
+            record => _temporaryFastDetectionSelectionIds.Contains(record.DetectionId));
 
         public string FastDetectionSelectionText
         {
@@ -508,22 +557,50 @@ namespace SzMVC.ViewModels
             }
         }
 
+        /// <summary>
+        /// Shows the current candidate's position in the selected detections still
+        /// available to review, including when navigation wraps after completion.
+        /// </summary>
         public string FastDetectionReviewText
         {
             get
             {
-                if (!IsFastDetectionSelectionReviewMode)
+                if (!IsFastDetectionSelectionReviewMode || IsFastDetectionMode)
                     return string.Empty;
 
                 IReadOnlyList<FastDetectionRecord> selectedRecords = GetSelectedFastDetectionRecords();
 
                 if (selectedRecords.Count == 0)
-                    return "No temporarily selected detections to review.";
+                    return string.Empty;
 
-                int displayIndex = Math.Min(_fastDetectionReviewIndex + 1, selectedRecords.Count);
-                return $"Reviewing selected detection {displayIndex} of {selectedRecords.Count} on the normal EEG screen";
+                int currentPosition = Math.Clamp(_fastDetectionReviewIndex, 0, selectedRecords.Count - 1) + 1;
+                return $"{currentPosition}/{selectedRecords.Count}";
             }
         }
+
+        public bool IsFastDetectionReviewFinished
+        {
+            get
+            {
+                bool hasVisibleReviewSelection = false;
+
+                foreach (FastDetectionRecord record in _visibleFastDetectionRecords)
+                {
+                    if (!_fastDetectionReviewSelectionIds.Contains(record.DetectionId))
+                        continue;
+
+                    hasVisibleReviewSelection = true;
+
+                    if (!_visitedFastDetectionReviewIds.Contains(record.DetectionId))
+                        return false;
+                }
+
+                return hasVisibleReviewSelection;
+            }
+        }
+
+        public bool ShowFastDetectionReviewProgress => !IsFastDetectionMode &&
+            (IsFastDetectionSelectionReviewMode || IsFastDetectionReviewFinished);
 
         public string FastDetectionReviewStatus
         {
@@ -595,6 +672,9 @@ namespace SzMVC.ViewModels
 
         private void SetSliderValue(int value, bool debounceRender)
         {
+            if (IsCaptureWindowLocked)
+                return;
+
             int newValue = ClampWindowStart(value);
 
             if (SetProperty(ref _sliderValue, newValue))
@@ -663,10 +743,10 @@ namespace SzMVC.ViewModels
         }
 
         private int _windowSecondsValue;
-        private int _windowSecondsSetting = 60;
+        private int _windowSecondsSetting = PlaybackService.DefaultWindowSeconds;
         /// <summary>
         /// Number of seconds actually loaded and displayed in this render pass.
-        /// Usually equals WindowSeconds (60), but may be shorter near the end
+        /// Usually equals WindowSecondsSetting, but may be shorter near the end
         /// of the recording.
         /// </summary>
         public int WindowSecondsValue
@@ -775,7 +855,14 @@ namespace SzMVC.ViewModels
         public double[] ChannelZoomFactors
         {
             get => _channelZoomFactors;
-            private set => SetProperty(ref _channelZoomFactors, value);
+            private set
+            {
+                if (SetProperty(ref _channelZoomFactors, value))
+                {
+                    OnPropertyChanged(nameof(FastDetectionZoomFactors));
+                    OnPropertyChanged(nameof(FastDetectionReferenceAmplitude));
+                }
+            }
         }
 
         /// <summary>
@@ -846,7 +933,19 @@ namespace SzMVC.ViewModels
 
                     SliderMaximum = Math.Max(0, _acqReader.durationSeconds - WindowSecondsSetting);
 
-                    if (SliderValue > SliderMaximum)
+                    if (IsFastDetectionMode)
+                    {
+                        UpdateSliderValueWithoutSeeking(SliderValue);
+                        ApplyFastDetectionPage();
+                    }
+                    else if (IsFastDetectionSelectionReviewMode &&
+                             GetCurrentFastDetectionReviewRecord() is FastDetectionRecord record)
+                    {
+                        int windowStart = GetCenteredWindowStart(record.MiddleSecond);
+                        UpdateSliderValueWithoutSeeking(windowStart);
+                        RenderAtSecond(windowStart, debounce: false);
+                    }
+                    else if (SliderValue > SliderMaximum)
                         SliderValue = SliderMaximum;
                     else
                         RenderAtSecond(SliderValue);
@@ -856,10 +955,10 @@ namespace SzMVC.ViewModels
 
         public ICommand ToggleSpeedCommand { get; }
 
-        /// <summary>Moves the window back by one WindowSeconds step.</summary>
+        /// <summary>Pauses and aligns the right edge to the selected time; repeats move back a full window.</summary>
         public ICommand SkipBackwardCommand { get; }
 
-        /// <summary>Moves the window forward by one WindowSeconds step.</summary>
+        /// <summary>Pauses and aligns the left edge to the selected time; repeats move forward a full window.</summary>
         public ICommand SkipForwardCommand { get; }
 
         /// <summary>Starts or stops playback. Updates IsPlaying when done.</summary>
@@ -1009,6 +1108,9 @@ namespace SzMVC.ViewModels
 
             _playback.SpeedChanged += (_, __) =>
             {
+                if (_playback.IsFastMode)
+                    ClearHighlightedChannel();
+
                 OnPropertyChanged(nameof(IsFastMode));
                 OnPropertyChanged(nameof(SpeedText));
             };
@@ -1016,6 +1118,15 @@ namespace SzMVC.ViewModels
             _playback.PlaybackStateChanged += (_, __) =>
             {
                 IsPlaying = _playback.IsPlaying;
+
+                // A separate pause selects the time where playback stopped.
+                // AlignSignalWindow saves any pending click before it pauses.
+                if (!IsPlaying)
+                    _selectedNavigationSecond = null;
+
+                if (IsPlaying && _playback.IsFastMode)
+                    ClearHighlightedChannel();
+
                 CheckReviewCompletion();
                 CommandManager.InvalidateRequerySuggested();
             };
@@ -1124,6 +1235,24 @@ namespace SzMVC.ViewModels
         }
 
         /// <summary>
+        /// Stops this recording's clock and cancels pending EEG work before the
+        /// reader is released. Each newly opened recording gets a fresh ViewModel.
+        /// </summary>
+        public void CloseSession()
+        {
+            if (_isSessionClosed)
+                return;
+
+            _isSessionClosed = true;
+            _playback.Pause();
+            CancelFastDetectionPageBuild();
+            ClearRenderCache();
+            _renderGenerationCts.Cancel();
+            _prefetchCts.Cancel();
+            _initializedAcqPath = null;
+        }
+
+        /// <summary>
         /// Probes and caches the video timelines without blocking the caller's
         /// synchronization context. MainWindow starts this after startup has
         /// completed and can display the returned warning when it becomes ready.
@@ -1213,6 +1342,7 @@ namespace SzMVC.ViewModels
             int targetSecond = (int)Math.Round(_acqReader.durationSeconds * clampedPercent / 100.0);
             targetSecond = Math.Max(0, Math.Min(targetSecond, _acqReader.durationSeconds));
 
+            ResetFastDetectionReviewProgress();
             IsFastDetectionMode = false;
             IsFastDetectionSelectionReviewMode = false;
             FastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
@@ -1272,7 +1402,9 @@ namespace SzMVC.ViewModels
             _fastDetectionPageIndex = 0;
             _fastDetectionReviewIndex = 0;
             _fastDetectionRecords.Clear();
+            _visibleFastDetectionRecords = Array.Empty<FastDetectionRecord>();
             _temporaryFastDetectionSelectionIds.Clear();
+            ResetFastDetectionReviewProgress();
             FastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
             FastDetectionReviewStatus = string.Empty;
             RaiseFastDetectionSelectionPropertiesChanged();
@@ -1281,6 +1413,7 @@ namespace SzMVC.ViewModels
             {
                 string detectionPath = FindFastDetectionFile();
                 _fastDetectionRecords.AddRange(LoadFastDetectionRecords(detectionPath));
+                RebuildVisibleFastDetectionRecords();
 
                 if (_fastDetectionRecords.Count == 0)
                 {
@@ -1305,6 +1438,7 @@ namespace SzMVC.ViewModels
 
         private void ExitFastDetectionMode()
         {
+            ResetFastDetectionReviewProgress();
             CancelFastDetectionPageBuild();
             IsFastDetectionMode = false;
             IsFastDetectionSelectionReviewMode = false;
@@ -1338,12 +1472,27 @@ namespace SzMVC.ViewModels
         private bool CanMoveFastDetectionNext()
             => IsFastDetectionMode && !IsFastDetectionSelectionReviewMode && _fastDetectionPageIndex + 1 < GetFastDetectionPageCount();
 
+        /// <summary>Counts pages after excluding detections on unchecked channels.</summary>
         private int GetFastDetectionPageCount()
         {
-            if (_fastDetectionRecords.Count == 0)
+            if (_visibleFastDetectionRecords.Length == 0)
                 return 0;
 
-            return (_fastDetectionRecords.Count + FastDetectionSnippetsPerPage - 1) / FastDetectionSnippetsPerPage;
+            return (_visibleFastDetectionRecords.Length + FastDetectionSnippetsPerPage - 1) / FastDetectionSnippetsPerPage;
+        }
+
+        /// <summary>Uses the same channel checkboxes as the normal EEG display.</summary>
+        private bool IsFastDetectionChannelVisible(int channelIndex)
+            => channelIndex >= 0 && channelIndex < ChannelVisibility.Length && ChannelVisibility[channelIndex];
+
+        /// <summary>Filters before paging while retaining original detection IDs and temporary selections.</summary>
+        private void RebuildVisibleFastDetectionRecords()
+        {
+            _visibleFastDetectionRecords = _fastDetectionRecords
+                .Where(record => IsFastDetectionChannelVisible(record.ChannelIndex))
+                .ToArray();
+
+            _fastDetectionPageIndex = Math.Clamp(_fastDetectionPageIndex, 0, Math.Max(0, GetFastDetectionPageCount() - 1));
         }
 
         private void RaiseFastDetectionPagePropertiesChanged()
@@ -1357,13 +1506,19 @@ namespace SzMVC.ViewModels
             OnPropertyChanged(nameof(FastDetectionSelectedCount));
             OnPropertyChanged(nameof(FastDetectionSelectionText));
             OnPropertyChanged(nameof(FastDetectionReviewText));
+            OnPropertyChanged(nameof(IsFastDetectionReviewFinished));
+            OnPropertyChanged(nameof(ShowFastDetectionReviewProgress));
             CommandManager.InvalidateRequerySuggested();
         }
 
-        private async void ApplyFastDetectionPage()
+        /// <summary>Builds the current filtered page; checkbox refreshes do not mark the recording complete.</summary>
+        private async void ApplyFastDetectionPage(bool allowReviewCompletion = true)
         {
+            if (_isSessionClosed)
+                return;
+
             int startIndex = _fastDetectionPageIndex * FastDetectionSnippetsPerPage;
-            FastDetectionRecord[] records = _fastDetectionRecords
+            FastDetectionRecord[] records = _visibleFastDetectionRecords
                 .Skip(startIndex)
                 .Take(FastDetectionSnippetsPerPage)
                 .ToArray();
@@ -1371,6 +1526,7 @@ namespace SzMVC.ViewModels
             int duration = _acqReader.durationSeconds;
             int channelCount = _acqReader.channelCount;
             int sampleRate = SampleRate;
+            int windowSeconds = WindowSecondsSetting;
             bool suppressSixtyHz = IsSixtyHzSuppressorEnabled;
             string[] labels = _channelLabelsSnapshot;
             HashSet<int> selectedIds = new HashSet<int>(
@@ -1387,7 +1543,8 @@ namespace SzMVC.ViewModels
             // Page number/buttons can update immediately while sample copying
             // and optional filtering happen away from the dispatcher.
             RaiseFastDetectionPagePropertiesChanged();
-            MarkReviewCompleteIfLastFastDetectionPage();
+            if (allowReviewCompletion)
+                MarkReviewCompleteIfLastFastDetectionPage();
 
             try
             {
@@ -1404,6 +1561,7 @@ namespace SzMVC.ViewModels
                             duration,
                             channelCount,
                             sampleRate,
+                            windowSeconds,
                             suppressSixtyHz,
                             labels,
                             selectedIds,
@@ -1453,6 +1611,7 @@ namespace SzMVC.ViewModels
             int duration,
             int channelCount,
             int sampleRate,
+            int windowSeconds,
             bool suppressSixtyHz,
             IReadOnlyList<string> labels,
             ISet<int> selectedIds,
@@ -1466,12 +1625,12 @@ namespace SzMVC.ViewModels
             if (duration <= 0)
                 return null;
 
-            int halfWindow = FastDetectionSnippetWindowSeconds / 2;
+            int halfWindow = windowSeconds / 2;
             int startSecond = Math.Max(0, record.MiddleSecond - halfWindow);
-            int endSecond = Math.Min(duration, startSecond + FastDetectionSnippetWindowSeconds);
+            int endSecond = Math.Min(duration, startSecond + windowSeconds);
 
-            if (endSecond - startSecond < FastDetectionSnippetWindowSeconds)
-                startSecond = Math.Max(0, endSecond - FastDetectionSnippetWindowSeconds);
+            if (endSecond - startSecond < windowSeconds)
+                startSecond = Math.Max(0, endSecond - windowSeconds);
 
             int lengthSeconds = endSecond - startSecond;
             if (lengthSeconds <= 0)
@@ -1511,11 +1670,12 @@ namespace SzMVC.ViewModels
         }
 
         private bool CanToggleFastDetectionSelection(FastDetectionSnippet snippet)
-            => snippet != null && IsFastDetectionMode && !IsFastDetectionSelectionReviewMode && !_isSaving;
+            => snippet != null && IsFastDetectionMode && !IsFastDetectionSelectionReviewMode &&
+               !_isSaving && IsFastDetectionChannelVisible(snippet.ChannelIndex);
 
         private void ToggleFastDetectionSelection(FastDetectionSnippet snippet)
         {
-            if (snippet == null)
+            if (!CanToggleFastDetectionSelection(snippet))
                 return;
 
             if (_temporaryFastDetectionSelectionIds.Contains(snippet.DetectionId))
@@ -1536,6 +1696,16 @@ namespace SzMVC.ViewModels
         private bool CanReviewFastDetectionSelections()
             => IsFastDetectionMode && !IsFastDetectionSelectionReviewMode && FastDetectionSelectedCount > 0 && !_isSaving;
 
+        /// <summary>
+        /// Clears progress when leaving this pass or choosing a new selection set.
+        /// </summary>
+        private void ResetFastDetectionReviewProgress()
+        {
+            _fastDetectionReviewSelectionIds.Clear();
+            _visitedFastDetectionReviewIds.Clear();
+            RaiseFastDetectionSelectionPropertiesChanged();
+        }
+
         private void StartFastDetectionSelectionReview()
         {
             IReadOnlyList<FastDetectionRecord> selectedRecords = GetSelectedFastDetectionRecords();
@@ -1546,6 +1716,12 @@ namespace SzMVC.ViewModels
                 RaiseFastDetectionSelectionPropertiesChanged();
                 return;
             }
+
+            // Freeze the denominator for this review pass before any saved
+            // candidates are removed from the temporary selection list.
+            ResetFastDetectionReviewProgress();
+            foreach (FastDetectionRecord record in selectedRecords)
+                _fastDetectionReviewSelectionIds.Add(record.DetectionId);
 
             // Review happens on the normal EEG screen. Temporary selections are not written to disk.
             CancelFastDetectionPageBuild();
@@ -1590,6 +1766,7 @@ namespace SzMVC.ViewModels
 
         private void ExitFastDetectionReview()
         {
+            ResetFastDetectionReviewProgress();
             CancelFastDetectionPageBuild();
             IsFastDetectionSelectionReviewMode = false;
             IsFastDetectionMode = false;
@@ -1604,6 +1781,7 @@ namespace SzMVC.ViewModels
 
         private void BackToFastDetectionList()
         {
+            ResetFastDetectionReviewProgress();
             _playback.Pause();
             IsPlaying = _playback.IsPlaying;
 
@@ -1636,7 +1814,7 @@ namespace SzMVC.ViewModels
                 record.ChannelIndex,
                 startSecond,
                 endSecond);
-            SeizureDetails? details = SeizureDetailsRequested?.Invoke(detailsRequest);
+            SeizureDetails? details = RequestSeizureDetails(detailsRequest);
 
             if (details == null)
             {
@@ -1730,7 +1908,7 @@ namespace SzMVC.ViewModels
 
         private IReadOnlyList<FastDetectionRecord> GetSelectedFastDetectionRecords()
         {
-            return _fastDetectionRecords
+            return _visibleFastDetectionRecords
                 .Where(record => _temporaryFastDetectionSelectionIds.Contains(record.DetectionId))
                 .ToArray();
         }
@@ -1751,7 +1929,8 @@ namespace SzMVC.ViewModels
             return selectedRecords[_fastDetectionReviewIndex];
         }
 
-        private void ShowCurrentFastDetectionReviewCandidate()
+        /// <summary>Opens the selected detection and starts playback at its displayed window's beginning.</summary>
+        private void ShowCurrentFastDetectionReviewCandidate(bool allowReviewCompletion = true)
         {
             FastDetectionRecord? record = GetCurrentFastDetectionReviewRecord();
 
@@ -1763,6 +1942,13 @@ namespace SzMVC.ViewModels
                 RaiseFastDetectionSelectionPropertiesChanged();
                 return;
             }
+
+            // Stop the previous candidate before changing the viewport or playback rate.
+            _playback.Pause();
+            _playback.SetRealTimeMode();
+
+            if (_fastDetectionReviewSelectionIds.Contains(record.DetectionId))
+                _visitedFastDetectionReviewIds.Add(record.DetectionId);
 
             // Review candidates on the normal EEG plot, not on the fast detection plot.
             IsFastDetectionMode = false;
@@ -1783,8 +1969,9 @@ namespace SzMVC.ViewModels
             CaptureStatus =
                 $"Fast detection candidate opened: Ch {record.ChannelIndex + 1} ({label}) at {record.MiddleSecond}s.";
 
-            RequestVideoForFastDetectionRecord(record);
-            MarkReviewCompleteIfLastFastDetectionCandidate(selectedRecords);
+            RequestVideoForFastDetectionRecord(record, centeredWindowStart);
+            if (allowReviewCompletion)
+                MarkReviewCompleteIfFastDetectionSelectionFinished();
             RaiseFastDetectionSelectionPropertiesChanged();
             CommandManager.InvalidateRequerySuggested();
         }
@@ -1800,7 +1987,7 @@ namespace SzMVC.ViewModels
             if (!IsFastDetectionMode || IsFastDetectionSelectionReviewMode)
                 return;
 
-            if (_temporaryFastDetectionSelectionIds.Count != 0)
+            if (FastDetectionSelectedCount != 0)
                 return;
 
             int pageCount = GetFastDetectionPageCount();
@@ -1811,13 +1998,13 @@ namespace SzMVC.ViewModels
             MarkWholeFileReviewComplete(_acqReader.durationSeconds);
         }
 
-        private void MarkReviewCompleteIfLastFastDetectionCandidate(
-            IReadOnlyList<FastDetectionRecord> selectedRecords)
+        /// <summary>
+        /// Marks completion only after every candidate in this pass has been
+        /// opened; wrapping backward to the last candidate cannot skip the others.
+        /// </summary>
+        private void MarkReviewCompleteIfFastDetectionSelectionFinished()
         {
-            if (selectedRecords == null || selectedRecords.Count == 0)
-                return;
-
-            if (_fastDetectionReviewIndex != selectedRecords.Count - 1)
+            if (!IsFastDetectionReviewFinished)
                 return;
 
             MarkWholeFileReviewComplete(_acqReader.durationSeconds);
@@ -1854,13 +2041,13 @@ namespace SzMVC.ViewModels
             return ClampWindowStart(centeredStart);
         }
 
-        private void RequestVideoForFastDetectionRecord(FastDetectionRecord record)
+        /// <summary>Seeks the video and shared EEG playhead to the beginning of the displayed candidate.</summary>
+        private void RequestVideoForFastDetectionRecord(FastDetectionRecord record, int startSecond)
         {
-            _playback.SetRealTimeMode();
-
             // Fire before Seek so the video VM has the selected channel before the shared clock raises Seeked.
-            VideoPointRequested?.Invoke(record.ChannelIndex, record.MiddleSecond);
-            _playback.Seek(record.MiddleSecond);
+            VideoPointRequested?.Invoke(record.ChannelIndex, startSecond);
+            _playback.Seek(startSecond);
+            PlaybackSecond = _playback.CurrentSecond;
 
             if (!_playback.IsPlaying)
                 _playback.Play();
@@ -1879,12 +2066,12 @@ namespace SzMVC.ViewModels
             if (duration <= 0)
                 return false;
 
-            int halfWindow = FastDetectionSnippetWindowSeconds / 2;
+            int halfWindow = FastDetectionSavedSnippetSeconds / 2;
             startSecond = Math.Max(0, middleSecond - halfWindow);
-            endSecond = Math.Min(duration, startSecond + FastDetectionSnippetWindowSeconds);
+            endSecond = Math.Min(duration, startSecond + FastDetectionSavedSnippetSeconds);
 
-            if (endSecond - startSecond < FastDetectionSnippetWindowSeconds)
-                startSecond = Math.Max(0, endSecond - FastDetectionSnippetWindowSeconds);
+            if (endSecond - startSecond < FastDetectionSavedSnippetSeconds)
+                startSecond = Math.Max(0, endSecond - FastDetectionSavedSnippetSeconds);
 
             return endSecond > startSecond;
         }
@@ -1972,17 +2159,51 @@ namespace SzMVC.ViewModels
             return true;
         }
 
-        /// <summary>Jumps back one full window. Clamped to 0 so it cannot go negative.</summary>
-        private void SkipBackward() =>
-            SetSliderValue(
-                Math.Max(0, SliderValue - WindowSecondsSetting),
-                debounceRender: false);
+        /// <summary>Places the selected time at the right edge, or continues backward from that edge.</summary>
+        private void SkipBackward() => AlignSignalWindow(moveForward: false);
 
-        /// <summary>Jumps forward one full window.</summary>
-        private void SkipForward() =>
-            SetSliderValue(
-                Math.Min(SliderMaximum, SliderValue + WindowSecondsSetting),
-                debounceRender: false);
+        /// <summary>Places the selected time at the left edge, or continues forward from that edge.</summary>
+        private void SkipForward() => AlignSignalWindow(moveForward: true);
+
+        /// <summary>Aligns an EEG window to the plot selection and keeps the paused video at that time.</summary>
+        private void AlignSignalWindow(bool moveForward)
+        {
+            if (_isSessionClosed || !_acqReader.isOpen || _acqReader.durationSeconds <= 0 ||
+                WindowSecondsSetting <= 0 || IsCaptureWindowLocked || IsFastDetectionMode)
+            {
+                return;
+            }
+
+            // A normal plot click also starts video playback. Preserve the actual
+            // clicked second even if that video has advanced before the arrow press.
+            int? selectedSecond = _selectedNavigationSecond;
+            int currentWindowStart = _targetWindowStart;
+            int currentWindowEnd = currentWindowStart + GetTargetWindowLength();
+            _playback.Pause();
+
+            int alignmentSecond = Math.Clamp(selectedSecond ?? _playback.CurrentSecond, 0, _acqReader.durationSeconds - 1);
+
+            // Once aligned, another press in the same direction turns a full page.
+            // A fresh click always takes precedence, including a click at an edge.
+            if (!selectedSecond.HasValue)
+            {
+                if (moveForward && alignmentSecond == currentWindowStart)
+                    alignmentSecond = Math.Min(_acqReader.durationSeconds - 1, currentWindowEnd);
+                else if (!moveForward && alignmentSecond == currentWindowEnd)
+                    alignmentSecond = currentWindowStart;
+            }
+
+            int windowStart = ClampWindowStart(moveForward ? alignmentSecond : alignmentSecond - WindowSecondsSetting);
+            _selectedNavigationSecond = null;
+
+            // Record the requested window before Seek. Rendering can finish later;
+            // seek-following must not replace this exact position with a page multiple.
+            UpdateSliderValueWithoutSeeking(windowStart);
+            RenderAtSecond(windowStart, debounce: false);
+            _playback.Seek(alignmentSecond);
+            IsPlaying = _playback.IsPlaying;
+            CommandManager.InvalidateRequerySuggested();
+        }
 
         /// <summary>
         /// Moves the normal EEG window by half of the selected page length.
@@ -2020,13 +2241,20 @@ namespace SzMVC.ViewModels
             CommandManager.InvalidateRequerySuggested();
         }
 
+        /// <summary>
+        /// Moves to the next detection page in fast detection selection,
+        /// or applies the existing EEG paging and fast playback shortcut.
+        /// </summary>
         private void HandleRightArrowHotKey()
         {
             if (_pendingCaptureStart != null)
                 return;
 
             if (IsFastDetectionMode)
+            {
+                FastDetectionNextPage();
                 return;
+            }
 
             // Speed changes apply only while fast play is running. When playback is
             // paused (for example after marking a seizure during fast play), Right
@@ -2046,13 +2274,20 @@ namespace SzMVC.ViewModels
             SkipForward();
         }
 
+        /// <summary>
+        /// Moves to the previous detection page in fast detection selection,
+        /// or applies the existing EEG paging and fast playback shortcut.
+        /// </summary>
         private void HandleLeftArrowHotKey()
         {
             if (_pendingCaptureStart != null)
                 return;
 
             if (IsFastDetectionMode)
+            {
+                FastDetectionPreviousPage();
                 return;
+            }
 
             // See HandleRightArrowHotKey: paused playback always pages.
             if (IsFastMode && _playback.IsPlaying)
@@ -2116,21 +2351,34 @@ namespace SzMVC.ViewModels
 
         private void SyncPlaybackTick(int second)
         {
+            if (_isSessionClosed)
+                return;
+
             PlaybackSecond = second;
             CheckReviewCompletion();
+
+            if (IsCaptureWindowLocked)
+                return;
 
             int windowStart = GetWindowStartForPlaybackSecond(second);
 
             // Compare with the requested window, not the displayed one, so a
             // page turn that is still rendering is not requested again.
             if (windowStart != _targetWindowStart)
+            {
+                _selectedNavigationSecond = null;
                 RenderAtSecond(windowStart, debounce: false);
+            }
 
             UpdateSliderValueWithoutSeeking(windowStart);
         }
 
         private void SyncPlaybackSeek(int second)
         {
+            if (_isSessionClosed)
+                return;
+
+            _selectedNavigationSecond = null;
             PlaybackSecond = second;
             CheckReviewCompletion();
             FollowPlaybackWindow(second);
@@ -2143,6 +2391,9 @@ namespace SzMVC.ViewModels
         /// </summary>
         private void SyncPlaybackPosition(int second)
         {
+            if (_isSessionClosed)
+                return;
+
             PlaybackSecond = second;
             CheckReviewCompletion();
             FollowPlaybackWindow(second);
@@ -2150,6 +2401,9 @@ namespace SzMVC.ViewModels
 
         private void FollowPlaybackWindow(int second)
         {
+            if (IsCaptureWindowLocked)
+                return;
+
             if (_acqReader.durationSeconds <= 0 || WindowSecondsSetting <= 0)
                 return;
 
@@ -2160,8 +2414,11 @@ namespace SzMVC.ViewModels
             int requestedStart = _targetWindowStart;
             int requestedEnd = requestedStart + GetTargetWindowLength();
 
-            // Staying inside the requested window means only the green marker moves.
-            if (second >= requestedStart && second < requestedEnd)
+            // Backward alignment intentionally leaves the paused marker exactly
+            // on the right edge. Treat that edge as visible so Seek does not snap
+            // the requested window back to a fixed page boundary.
+            if (second >= requestedStart &&
+                (second < requestedEnd || (!_playback.IsPlaying && second == requestedEnd)))
                 return;
 
             int windowStart = GetSeekWindowStart(second);
@@ -2171,6 +2428,9 @@ namespace SzMVC.ViewModels
 
         private void CheckReviewCompletion()
         {
+            if (_isSessionClosed)
+                return;
+
             if (!IsReviewProgressEnabled)
                 return;
 
@@ -2382,6 +2642,7 @@ namespace SzMVC.ViewModels
             IsPlaying = _playback.IsPlaying;
             _playback.SetRealTimeMode();
 
+            ResetFastDetectionReviewProgress();
             IsFastDetectionMode = false;
             IsFastDetectionSelectionReviewMode = false;
             FastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
@@ -2619,28 +2880,77 @@ namespace SzMVC.ViewModels
         private bool CanCompleteCaptureDrag(SeizureCapturePoint point)
             => point != null && IsSeizureCaptureMode && !_isSaving && _pendingCaptureStart != null;
 
+        /// <summary>Locks the EEG selection to its page and starts the selected channel's video.</summary>
         private void StartCaptureDrag(SeizureCapturePoint point)
         {
             if (!CanStartCaptureDrag(point))
                 return;
 
-            // Freeze the playback clock before storing the first endpoint. This
-            // prevents real-time and fast playback from advancing the EEG page
-            // while the reviewer is holding the mouse button.
-            _playback.Pause();
-            IsPlaying = _playback.IsPlaying;
-
             _pendingCaptureStart = point;
+            KeepCaptureWindowVisible();
             SelectionStartSecond = point.Second;
             SelectionEndSecond = point.Second;
             SelectionChannelIndex = point.ChannelIndex;
             HighlightedChannelIndex = point.ChannelIndex;
+
+            PlayCaptureVideo(point.ChannelIndex, point.Second);
 
             string label = EegLabel.Resolve(ChannelLabels, point.ChannelIndex);
             CaptureStatus =
                 $"Selecting seizure on channel {point.ChannelIndex + 1} ({label}). " +
                 "Keep holding the mouse button and drag to the seizure end.";
             CommandManager.InvalidateRequerySuggested();
+        }
+
+        /// <summary>Cancels an unfinished page turn without stopping the shared video clock.</summary>
+        private void KeepCaptureWindowVisible()
+        {
+            Interlocked.Increment(ref _renderRequestVersion);
+            _renderDebounceCts?.Cancel();
+            _pendingRenderStartSecond = null;
+            _pendingRenderRequestVersion = 0;
+            CancelPendingPrefetches();
+            ResetTargetWindowToDisplayed();
+            UpdateSliderValueWithoutSeeking(StartSecond);
+        }
+
+        /// <summary>Plays the selected channel at real time while EEG paging is held for capture.</summary>
+        private void PlayCaptureVideo(int channelIndex, int second)
+        {
+            _playback.SetRealTimeMode();
+            VideoPointRequested?.Invoke(channelIndex, second);
+            _playback.Seek(second);
+            _playback.Play();
+            IsPlaying = _playback.IsPlaying;
+        }
+
+        /// <summary>Previews the selected event during classification and exits capture on cancellation.</summary>
+        private SeizureDetails? RequestSeizureDetails(SeizureDetailsRequest request)
+        {
+            _isSeizureDetailsOpen = true;
+
+            try
+            {
+                PlayCaptureVideo(request.ChannelIndex, request.StartSecond);
+                SeizureDetails? details = SeizureDetailsRequested?.Invoke(request);
+
+                if (details == null)
+                {
+                    IsSeizureCaptureMode = false;
+                    _pendingCaptureStart = null;
+                    ClearSelection();
+                    ClearHighlightedChannel();
+                    CaptureStatus = "Seizure details were cancelled. Seizure capture off. Click EEG signal to jump video.";
+                }
+
+                return details;
+            }
+            finally
+            {
+                _isSeizureDetailsOpen = false;
+                FollowPlaybackWindow(_playback.CurrentSecond);
+                CommandManager.InvalidateRequerySuggested();
+            }
         }
 
         private void UpdateCaptureDrag(SeizureCapturePoint point)
@@ -2703,17 +3013,7 @@ namespace SzMVC.ViewModels
             // ── First click ───────────────────────────────────────────────────
             if (_pendingCaptureStart == null)
             {
-                _pendingCaptureStart = point;
-
-                SelectionStartSecond = point.Second;
-                SelectionEndSecond = null;
-                SelectionChannelIndex = point.ChannelIndex;
-                HighlightedChannelIndex = point.ChannelIndex;
-
-                string label = EegLabel.Resolve(ChannelLabels, point.ChannelIndex);
-                CaptureStatus =
-                    $"Start marked: channel {point.ChannelIndex + 1} ({label}) at {point.Second}s. " +
-                    "Drag to the seizure end and release the mouse button.";
+                StartCaptureDrag(point);
                 return;
             }
 
@@ -2748,12 +3048,6 @@ namespace SzMVC.ViewModels
             CompleteCaptureSelection(start, point);
         }
 
-        /// <summary>
-        /// Converts the two inclusive display bins to the half-open range used
-        /// by storage and export: [first selected bin, last selected bin + 1).
-        /// Keeping the active overlay in inclusive-bin form makes its right edge
-        /// agree with the release cursor while the save range remains precise.
-        /// </summary>
         /// <summary>
         /// Converts the two inclusive display bins to the half-open range used
         /// by storage and export: [first selected bin, last selected bin + 1).
@@ -2808,24 +3102,10 @@ namespace SzMVC.ViewModels
                     firstSelectedBin,
                     endSecondExclusive);
 
-            SeizureDetails? details =
-                SeizureDetailsRequested?.Invoke(detailsRequest);
+            SeizureDetails? details = RequestSeizureDetails(detailsRequest);
 
             if (details == null)
-            {
-                ClearSelection();
-                ClearHighlightedChannel();
-
-                CaptureStatus = IsSecondaryReview
-                    ? "Secondary seizure details were cancelled. " +
-                      "Click and drag across a seizure to try again."
-                    : "Seizure details were cancelled. " +
-                      "Seizure capture is still on. " +
-                      "Click and drag across a seizure to try again.";
-
-                CommandManager.InvalidateRequerySuggested();
                 return;
-            }
 
             // -----------------------------------------------------------------
             // SECONDARY REVIEW
@@ -2981,6 +3261,50 @@ namespace SzMVC.ViewModels
         {
         }
 
+        /// <summary>
+        /// Updates both plots when Auto Zoom is toggled or a manual slider disables it.
+        /// Only display scaling changes; samples are reused.
+        /// </summary>
+        public void SetAutoZoomEnabled(bool isEnabled)
+        {
+            if (_isSessionClosed || _isAutoZoomEnabled == isEnabled)
+                return;
+
+            _isAutoZoomEnabled = isEnabled;
+            OnPropertyChanged(nameof(IsAutoZoomEnabled));
+            OnPropertyChanged(nameof(FastDetectionZoomFactors));
+        }
+
+        /// <summary>Enables automatic peak fitting in both EEG plot controls.</summary>
+        public bool IsAutoZoomEnabled => _isAutoZoomEnabled;
+
+        /// <summary>
+        /// Selects the hourly automatic factor at the detection center, or the
+        /// channel's current manual factor. Automatic factors are not capped at 32x.
+        /// </summary>
+        private double GetFastDetectionZoomFactor(FastDetectionSnippet snippet)
+        {
+            int channelIndex = snippet.ChannelIndex;
+            if (channelIndex < 0 || channelIndex >= _acqReader.channelCount)
+                return DefaultChannelZoomFactor;
+
+            if (_isAutoZoomEnabled && _hourlyAutoZoomFactors.Length > 0)
+            {
+                int hourIndex = Math.Min(
+                    Math.Max(0, snippet.MiddleSecond) / (60 * 60),
+                    _hourlyAutoZoomFactors.Length - 1);
+                double[] hourlyFactors = _hourlyAutoZoomFactors[hourIndex];
+
+                return channelIndex < hourlyFactors.Length
+                    ? SanitizeAutoZoomFactor(hourlyFactors[channelIndex])
+                    : DefaultChannelZoomFactor;
+            }
+
+            return channelIndex < ChannelZoomFactors.Length
+                ? SanitizeZoomFactor(ChannelZoomFactors[channelIndex])
+                : DefaultChannelZoomFactor;
+        }
+
         public void SetChannelZoomFactors(double[]? zoomFactors)
         {
             int channelCount = _acqReader.isOpen
@@ -3035,17 +3359,12 @@ namespace SzMVC.ViewModels
             return copy;
         }
 
+        /// <summary>Applies channel checkboxes to both EEG views and the selected-detection review list.</summary>
         public void SetChannelVisibility(bool[]? visibility)
         {
             int channelCount = _acqReader.isOpen
                 ? Math.Max(0, _acqReader.channelCount)
                 : Math.Max(0, visibility?.Length ?? 0);
-
-            if (channelCount == 0)
-            {
-                ChannelVisibility = Array.Empty<bool>();
-                return;
-            }
 
             bool[] sanitized = CreateDefaultChannelVisibility(channelCount);
 
@@ -3057,6 +3376,13 @@ namespace SzMVC.ViewModels
                     sanitized[i] = visibility[i];
             }
 
+            if (ChannelVisibility.SequenceEqual(sanitized))
+                return;
+
+            int? currentDetectionId = IsFastDetectionSelectionReviewMode
+                ? GetCurrentFastDetectionReviewRecord()?.DetectionId
+                : null;
+
             ChannelVisibility = sanitized;
 
             if (HighlightedChannelIndex is int highlightedIndex &&
@@ -3066,6 +3392,69 @@ namespace SzMVC.ViewModels
             {
                 ClearHighlightedChannel();
             }
+
+            RefreshFastDetectionAfterChannelVisibilityChanged(currentDetectionId);
+        }
+
+        /// <summary>Refreshes pages and review navigation immediately after a channel checkbox changes.</summary>
+        private void RefreshFastDetectionAfterChannelVisibilityChanged(int? currentDetectionId)
+        {
+            RebuildVisibleFastDetectionRecords();
+
+            if (IsFastDetectionMode)
+            {
+                // Clear old rows immediately; a cancelled background build must not restore them.
+                FastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
+                ApplyFastDetectionPage(allowReviewCompletion: false);
+            }
+            else if (IsFastDetectionSelectionReviewMode)
+            {
+                IReadOnlyList<FastDetectionRecord> selectedRecords = GetSelectedFastDetectionRecords();
+
+                if (selectedRecords.Count == 0)
+                {
+                    _playback.Pause();
+                    IsSeizureCaptureMode = false;
+                    _pendingCaptureStart = null;
+                    ClearSelection();
+                    ClearHighlightedChannel();
+                    ResetFastDetectionReviewProgress();
+                    IsFastDetectionSelectionReviewMode = false;
+                    IsFastDetectionMode = true;
+                    _fastDetectionReviewIndex = 0;
+                    FastDetectionReviewStatus = "No selected detections on the checked channels.";
+                    FastDetectionSnippets = Array.Empty<FastDetectionSnippet>();
+                    ApplyFastDetectionPage(allowReviewCompletion: false);
+                }
+                else
+                {
+                    int currentIndex = -1;
+
+                    for (int i = 0; i < selectedRecords.Count; i++)
+                    {
+                        FastDetectionRecord record = selectedRecords[i];
+                        _fastDetectionReviewSelectionIds.Add(record.DetectionId);
+
+                        if (record.DetectionId == currentDetectionId)
+                            currentIndex = i;
+                    }
+
+                    if (currentIndex >= 0)
+                    {
+                        // A different channel changed; keep the current candidate and playback position.
+                        _fastDetectionReviewIndex = currentIndex;
+                    }
+                    else
+                    {
+                        _pendingCaptureStart = null;
+                        ClearSelection();
+                        _fastDetectionReviewIndex = Math.Min(_fastDetectionReviewIndex, selectedRecords.Count - 1);
+                        ShowCurrentFastDetectionReviewCandidate(allowReviewCompletion: false);
+                    }
+                }
+            }
+
+            RaiseFastDetectionPagePropertiesChanged();
         }
 
         private bool[] CreateDefaultChannelVisibility(int channelCount)
@@ -3107,10 +3496,9 @@ namespace SzMVC.ViewModels
             double[][] zoomSchedule = new double[hourlyRms.Length][];
             double recordingReferenceAmplitude = 0.0;
 
-            // Preserve the real peak for ordinary data, but cap its influence at
-            // six centered RMS values. A lone saturation artifact can therefore
-            // be visibly clipped without flattening the rest of the recording.
-            // The hourly factors remain the only changing scale in EEGPlot.
+            // Preserve the existing RMS-limited recording reference for manual zoom.
+            // Automatic factors below use the full hourly peak so a seizure peak
+            // above this reference is still given enough room to fit.
             for (int hourIndex = 0; hourIndex < hourlyRms.Length; hourIndex++)
             {
                 double[] rmsByChannel = hourlyRms[hourIndex] ?? Array.Empty<double>();
@@ -3161,7 +3549,11 @@ namespace SzMVC.ViewModels
                     double peak = channelIndex < peaksByChannel.Length
                         ? peaksByChannel[channelIndex]
                         : 0.0;
-                    double hourlyDisplayAmplitude = CalculateRobustDisplayAmplitude(rms, peak);
+                    double hourlyDisplayAmplitude = peak > 0.0 &&
+                                                    !double.IsNaN(peak) &&
+                                                    !double.IsInfinity(peak)
+                        ? peak
+                        : CalculateRobustDisplayAmplitude(rms, peak);
 
                     double requestedFactor = hourlyDisplayAmplitude > 0.0 &&
                                              !double.IsNaN(hourlyDisplayAmplitude) &&
@@ -3171,10 +3563,9 @@ namespace SzMVC.ViewModels
                           _autoZoomDisplayReferenceAmplitude / hourlyDisplayAmplitude
                         : DefaultChannelZoomFactor;
 
-                    // The RMS-limited display amplitude, rather than the single
-                    // largest sample, reaches 95% of the available half-row.
-                    // EEGPlot uses the actual visible-row height, so hiding channels
-                    // automatically gives the remaining traces more room.
+                    // Leave a margin around the full hourly peak. Both renderers
+                    // also check the displayed, mean-centered samples, since a
+                    // local baseline or FIR filtering can enlarge their excursion.
                     factors[channelIndex] = SanitizeAutoZoomFactor(requestedFactor);
                 }
 
@@ -3275,6 +3666,9 @@ namespace SzMVC.ViewModels
         /// </summary>
         private async void RenderAtSecond(int startSecond, bool debounce = true)
         {
+            if (_isSessionClosed || IsCaptureWindowLocked)
+                return;
+
             if (_acqReader.durationSeconds <= 0)
                 return;
 
@@ -3540,6 +3934,9 @@ namespace SzMVC.ViewModels
 
         private void ApplyRenderedWindow(RenderedEegWindow renderedWindow)
         {
+            if (_isSessionClosed)
+                return;
+
             StartSecond = renderedWindow.StartSecond;
             WindowSecondsValue = renderedWindow.WindowSeconds;
             ChannelData = renderedWindow.ChannelData;
@@ -3566,6 +3963,9 @@ namespace SzMVC.ViewModels
         /// </summary>
         private void QueueNextWindowPrefetch(int currentStartSecond)
         {
+            if (_isSessionClosed)
+                return;
+
             if (!_acqReader.isOpen || _acqReader.durationSeconds <= 0 || WindowSecondsSetting <= 0)
                 return;
 
@@ -4318,6 +4718,7 @@ namespace SzMVC.ViewModels
             // Play() raises PlaybackStateChanged. Setting the highlight here keeps
             // the selected channel highlighted after playback starts.
             HighlightedChannelIndex = channelIndex;
+            _selectedNavigationSecond = _playback.CurrentSecond;
 
             string label = EegLabel.Resolve(ChannelLabels, channelIndex);
             CaptureStatus = $"Video jumped to channel {channelIndex + 1} ({label}) at {second}s.";

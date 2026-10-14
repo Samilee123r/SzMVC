@@ -1,24 +1,32 @@
 ﻿using System;
 using System.ComponentModel;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
 namespace SzMVC.Views
 {
     public partial class LoadingWindow : Window
     {
+        private const int MouseFrameMilliseconds = 180;
+
         private readonly Stopwatch elapsed = Stopwatch.StartNew();
         private readonly DispatcherTimer elapsedTimer;
+        private BitmapSource[] mouseFrames = Array.Empty<BitmapSource>();
+        private int mouseFrameIndex = -1;
         private double reportedPercentage;
         private bool allowClose;
 
         public LoadingWindow()
         {
             InitializeComponent();
+            InitializeMouseFrames();
 
             elapsedTimer = new DispatcherTimer(
                 TimeSpan.FromMilliseconds(50),
@@ -62,6 +70,128 @@ namespace SzMVC.Views
         private void OnElapsedTimerTick(object? sender, EventArgs e)
         {
             ElapsedText.Text = $"T+{elapsed.Elapsed.TotalSeconds:0.00}s";
+            UpdateMouseFrame();
+        }
+
+        /// <summary>Loads the two embedded walking poses once on the loading window's dispatcher.</summary>
+        private void InitializeMouseFrames()
+        {
+            List<BitmapSource> frames = new List<BitmapSource>();
+
+            foreach (string assetName in new[] { "LoadingRat.png", "LoadingRatStep.png" })
+            {
+                try
+                {
+                    BitmapImage frame = new BitmapImage();
+                    frame.BeginInit();
+                    frame.CacheOption = BitmapCacheOption.OnLoad;
+                    frame.UriSource = new Uri($"pack://application:,,,/Assets/{assetName}", UriKind.Absolute);
+                    frame.EndInit();
+                    frame.Freeze();
+
+                    // The original PNG already has transparency. Only the new
+                    // pose has a white canvas; retain the white fur inside its outline.
+                    frames.Add(assetName == "LoadingRatStep.png"
+                        ? RemoveOuterWhiteBackground(frame)
+                        : frame);
+                }
+                catch (Exception ex)
+                {
+                    // A decorative asset must not prevent a recording from opening.
+                    // If one frame is unavailable, the other remains a static mouse.
+                    Trace.TraceWarning($"Could not load mouse animation frame {assetName}: {ex.Message}");
+                }
+            }
+
+            mouseFrames = frames.ToArray();
+            UpdateMouseFrame();
+        }
+
+        /// <summary>Switches poses without decoding another image or starting another timer.</summary>
+        private void UpdateMouseFrame()
+        {
+            if (mouseFrames.Length == 0)
+                return;
+
+            int nextFrame = (int)(elapsed.ElapsedMilliseconds / MouseFrameMilliseconds % mouseFrames.Length);
+
+            if (nextFrame == mouseFrameIndex)
+                return;
+
+            mouseFrameIndex = nextFrame;
+            MouseSprite.Source = mouseFrames[nextFrame];
+        }
+
+        /// <summary>Clears only white pixels connected to the canvas edge, preserving enclosed white fur.</summary>
+        private static BitmapSource RemoveOuterWhiteBackground(BitmapSource source)
+        {
+            FormatConvertedBitmap converted = new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+            int width = converted.PixelWidth;
+            int height = converted.PixelHeight;
+            int stride = checked(width * 4);
+            int pixelCount = checked(width * height);
+            byte[] pixels = new byte[checked(stride * height)];
+            converted.CopyPixels(pixels, stride, 0);
+
+            bool[] visited = new bool[pixelCount];
+            int[] queue = new int[pixelCount];
+            int queueStart = 0;
+            int queueEnd = 0;
+
+            // Seed every edge so disconnected areas of the white canvas are removed.
+            for (int x = 0; x < width; x++)
+            {
+                QueueBackgroundPixel(x);
+                QueueBackgroundPixel((height - 1) * width + x);
+            }
+
+            for (int y = 0; y < height; y++)
+            {
+                QueueBackgroundPixel(y * width);
+                QueueBackgroundPixel(y * width + width - 1);
+            }
+
+            while (queueStart < queueEnd)
+            {
+                int index = queue[queueStart++];
+                int x = index % width;
+                int y = index / width;
+
+                if (x > 0)
+                    QueueBackgroundPixel(index - 1);
+                if (x + 1 < width)
+                    QueueBackgroundPixel(index + 1);
+                if (y > 0)
+                    QueueBackgroundPixel(index - width);
+                if (y + 1 < height)
+                    QueueBackgroundPixel(index + width);
+            }
+
+            // Keep the complete original canvas. The supplied poses already share
+            // the same proportions and position; cropping them separately would jitter.
+            BitmapSource transparent = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, stride);
+            transparent.Freeze();
+            return transparent;
+
+            // Adds a transparent or near-white neighbor to the background flood fill.
+            void QueueBackgroundPixel(int index)
+            {
+                if (visited[index])
+                    return;
+
+                visited[index] = true;
+                int offset = index * 4;
+                bool isWhite = pixels[offset] >= 245 && pixels[offset + 1] >= 245 && pixels[offset + 2] >= 245;
+
+                if (pixels[offset + 3] != 0 && !isWhite)
+                    return;
+
+                pixels[offset] = 0;
+                pixels[offset + 1] = 0;
+                pixels[offset + 2] = 0;
+                pixels[offset + 3] = 0;
+                queue[queueEnd++] = index;
+            }
         }
 
         private void UpdateProgressWidth(bool animate)

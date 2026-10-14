@@ -49,6 +49,7 @@ namespace SzMVC
         private string startupReviewSessionWarning = string.Empty;
         private bool startupCompletionStarted;
         private bool startupIsClosing;
+        private bool videoCloseRequestPending;
         private bool reviewCompletionErrorShown;
         private string secondaryReviewerInitials = string.Empty;
         private Window? hotkeyHelpWindow;
@@ -217,7 +218,9 @@ namespace SzMVC
                 // The zoom sliders also live on the video window. They only affect
                 // how the EEG traces are drawn; the raw EEG data is unchanged.
                 videoVm.ChannelZoomFactorsChanged += vm.SetChannelZoomFactors;
+                videoVm.PropertyChanged += OnVideoZoomModeChanged;
                 vm.SetChannelZoomFactors(videoVm.GetChannelZoomFactors());
+                vm.SetAutoZoomEnabled(videoVm.IsAutoZoomEnabled);
 
                 // Channel visibility is generated dynamically from the ACQ channel list.
                 // Physical channels labeled exactly "E" default to hidden, while the user
@@ -238,11 +241,20 @@ namespace SzMVC
                 // The Fast Detection button lives on the video window, but the main
                 // EEG ViewModel owns the signal screen, file reading, and paging.
                 videoVm.FastDetectionRequested += vm.EnterFastDetectionMode;
+                vm.PropertyChanged += OnMainReviewModeChanged;
+                UpdateFastDetectionButtonState();
                 videoVm.ScreenSwapRequested += OnScreenSwapRequested;
                 videoVm.ThemeChanged += ApplyTheme;
 
                 loading.Report("Loading the selected recording...", 20);
                 vm.Initialize(acqPath, loading.Report);
+                string recordingName = Path.GetFileNameWithoutExtension(acqPath);
+                // Hide the initial ACQ part suffix in titles only; keep file paths intact.
+                if (recordingName.EndsWith("-000", StringComparison.Ordinal))
+                {
+                    recordingName = recordingName[..^4];
+                }
+                Title = recordingName;
                 videoVm.SetAutoZoomSchedule(vm.GetHourlyAutoZoomFactors());
 
                 loading.Report("Reading review session history...", 98);
@@ -262,6 +274,7 @@ namespace SzMVC
                 loading.Report("Preparing application displays...", 99);
                 Views.VideoWindow createdVideoWindow = new Views.VideoWindow
                 {
+                    Title = recordingName,
                     DataContext = videoVm,
                     Opacity = 0,
                     ShowInTaskbar = false,
@@ -272,6 +285,7 @@ namespace SzMVC
                     TaskCreationOptions.RunContinuationsAsynchronously);
                 createdVideoWindow.ContentRendered += OnStartupVideoWindowContentRendered;
                 createdVideoWindow.Closed += OnStartupVideoWindowClosed;
+                createdVideoWindow.Closing += OnVideoWindowClosing;
                 createdVideoWindow.PreviewKeyDown += MainWindow_PreviewKeyDown;
 
                 ApplyApplicationScreenLayout();
@@ -288,6 +302,8 @@ namespace SzMVC
                 startupReviewSessionState = null;
                 DisposeAcqReader();
                 loading?.Dispose();
+                if (videoWindow != null)
+                    videoWindow.Closing -= OnVideoWindowClosing;
                 videoWindow?.Close();
 
                 // Already closed. App closes this window next, and its Closed
@@ -295,6 +311,43 @@ namespace SzMVC
                 videoWindow = null;
                 throw;
             }
+        }
+
+        /// <summary>
+        /// Keeps fast-detection plots aware of Auto Zoom changes, including when
+        /// a manual channel-slider adjustment turns automatic scaling off.
+        /// </summary>
+        private void OnVideoZoomModeChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (sender is VideoWindowViewModel vm &&
+                e.PropertyName == nameof(VideoWindowViewModel.IsAutoZoomEnabled))
+            {
+                mainViewModel?.SetAutoZoomEnabled(vm.IsAutoZoomEnabled);
+            }
+        }
+
+        /// <summary>Keeps the video-side button synchronized with fast-detection navigation.</summary>
+        private void OnMainReviewModeChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (string.IsNullOrEmpty(e.PropertyName) ||
+                e.PropertyName == nameof(MainWindowViewModel.IsFastDetectionMode) ||
+                e.PropertyName == nameof(MainWindowViewModel.IsFastDetectionSelectionReviewMode) ||
+                e.PropertyName == nameof(MainWindowViewModel.ShowFastDetectionReviewProgress))
+            {
+                UpdateFastDetectionButtonState();
+            }
+        }
+
+        /// <summary>Includes the finished review page until the user returns to the normal EEG screen.</summary>
+        private void UpdateFastDetectionButtonState()
+        {
+            if (mainViewModel == null || videoViewModel == null)
+                return;
+
+            videoViewModel.IsFastDetectionActive =
+                mainViewModel.IsFastDetectionMode ||
+                mainViewModel.IsFastDetectionSelectionReviewMode ||
+                mainViewModel.ShowFastDetectionReviewProgress;
         }
 
         private void OnScreenSwapRequested()
@@ -400,24 +453,19 @@ namespace SzMVC
         /// mode. WPF then maximizes the window on the monitor it now occupies, and
         /// handles any DPI change itself.
         /// </summary>
+        /// <summary>
+        /// Positions a window on the requested monitor. A window that has not been
+        /// shown remains normal until its Loaded event because WPF does not allow
+        /// ShowActivated=false and WindowState=Maximized during the first Show call.
+        /// </summary>
         private static void LockWindowToScreen(Window window, WinFormsScreen screen)
         {
             var workingArea = screen.WorkingArea;
 
-            // Restore first so WPF uses the requested monitor when Maximize is
-            // applied. CanMinimize keeps each application window assigned to its
-            // display until the user intentionally uses Screen Swap.
             window.ResizeMode = ResizeMode.CanResize;
             window.WindowState = WindowState.Normal;
-
-            // Manual must be set before the handle is created. WPF applies the
-            // startup location while creating the handle, and any other value
-            // would re-center the window after it has been moved.
             window.WindowStartupLocation = WindowStartupLocation.Manual;
 
-            // Both windows are placed during startup, before they are shown.
-            // EnsureHandle creates the native window without showing it, so it
-            // can be positioned now and then appears maximized on this monitor.
             IntPtr handle = new WindowInteropHelper(window).EnsureHandle();
 
             bool moved = handle != IntPtr.Zero &&
@@ -432,9 +480,6 @@ namespace SzMVC
 
             if (!moved)
             {
-                // Read the error code before building the message. A "global::"
-                // qualifier cannot go inside an interpolation hole, because the
-                // compiler treats its colon as the start of a format specifier.
                 int win32Error =
                     global::System.Runtime.InteropServices.Marshal.GetLastWin32Error();
 
@@ -443,6 +488,31 @@ namespace SzMVC
                     $"Win32 error: {win32Error}");
             }
 
+            window.Loaded -= MaximizeWindowAfterLoad;
+
+            if (window.IsVisible)
+            {
+                window.WindowState = WindowState.Maximized;
+                window.ResizeMode = ResizeMode.CanMinimize;
+            }
+            else
+            {
+                window.Loaded += MaximizeWindowAfterLoad;
+            }
+        }
+
+        /// <summary>
+        /// Maximizes a pre-positioned application window after its initial Show call
+        /// has reached the Loaded state.
+        /// </summary>
+        private static void MaximizeWindowAfterLoad(
+            object sender,
+            RoutedEventArgs e)
+        {
+            if (sender is not Window window)
+                return;
+
+            window.Loaded -= MaximizeWindowAfterLoad;
             window.WindowState = WindowState.Maximized;
             window.ResizeMode = ResizeMode.CanMinimize;
         }
@@ -2127,6 +2197,39 @@ namespace SzMVC
             }
         }
 
+        /// <summary>
+        /// Routes a video-window close through the main window so both windows
+        /// share the save guard, review-progress persistence, and session cleanup.
+        /// </summary>
+        private void OnVideoWindowClosing(object? sender, CancelEventArgs e)
+        {
+            if (startupIsClosing || !ReferenceEquals(sender, videoWindow))
+                return;
+
+            // Keep the video window alive until the main window accepts closing.
+            // Defer the request so its cleanup cannot call Close on this window
+            // while this same Closing event is still being dispatched.
+            e.Cancel = true;
+            if (videoCloseRequestPending)
+                return;
+
+            videoCloseRequestPending = true;
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                try
+                {
+                    if (!startupIsClosing)
+                        Close();
+                }
+                finally
+                {
+                    // A save in progress can cancel the main-window close.
+                    // Leave both windows available for another close attempt.
+                    videoCloseRequestPending = false;
+                }
+            }));
+        }
+
         private void OnMainWindowClosing(object? sender, CancelEventArgs e)
         {
             if (mainViewModel?.IsSaving == true)
@@ -2149,6 +2252,7 @@ namespace SzMVC
 
             if (videoWindow != null)
             {
+                videoWindow.Closing -= OnVideoWindowClosing;
                 videoWindow.ContentRendered -= OnStartupVideoWindowContentRendered;
                 videoWindow.Closed -= OnStartupVideoWindowClosed;
             }
@@ -2159,8 +2263,12 @@ namespace SzMVC
             hotkeyHelpWindow?.Close();
             hotkeyHelpWindow = null;
 
+            if (mainViewModel != null)
+                mainViewModel.PropertyChanged -= OnMainReviewModeChanged;
+
             if (videoViewModel != null)
             {
+                videoViewModel.PropertyChanged -= OnVideoZoomModeChanged;
                 videoViewModel.ScreenSwapRequested -= OnScreenSwapRequested;
                 videoViewModel.ThemeChanged -= ApplyTheme;
             }
@@ -2198,6 +2306,7 @@ namespace SzMVC
         private void OnMainWindowClosed(object? sender, EventArgs e)
         {
             Closed -= OnMainWindowClosed;
+            mainViewModel?.CloseSession();
 
             // Close the video window together with the EEG window. On a normal exit
             // the application would close it anyway, but after a failed startup the
@@ -2494,7 +2603,10 @@ namespace SzMVC
             mainViewModel?.SetLightMode(useLightMode);
         }
 
-        private void HotkeyHelp_Click(object sender, RoutedEventArgs e)
+        /// <summary>
+        /// Opens or activates shortcut help, centered on the window that requested it.
+        /// </summary>
+        internal void ShowHotkeyHelp(Window? owner = null)
         {
             if (hotkeyHelpWindow != null && hotkeyHelpWindow.IsVisible)
             {
@@ -2512,7 +2624,7 @@ namespace SzMVC
                 SizeToContent = SizeToContent.Height,
                 ResizeMode = ResizeMode.NoResize,
                 WindowStartupLocation = WindowStartupLocation.CenterOwner,
-                Owner = this,
+                Owner = owner ?? this,
                 WindowStyle = WindowStyle.None,
                 AllowsTransparency = true,
                 Background = global::System.Windows.Media.Brushes.Transparent,
@@ -2603,10 +2715,13 @@ namespace SzMVC
 
             content.Children.Add(CreateHelpSection(
                 "Normal or paused mode",
-                "Right Arrow  - Next EEG screen\n" +
-                "Left Arrow   - Previous EEG screen\n" +
+                "Right Arrow  - Start window at timer\n" +
+                "Left Arrow   - End window at timer\n" +
                 "Up Arrow     - Switch to fast mode\n" +
-                "Down Arrow   - Play or pause"));
+                "Down Arrow   - Play or pause\n\n" +
+                "Skipping pauses playback. At the same edge,\n" +
+                "press again to move a full window.\n" +
+                "Window movement stops at recording boundaries."));
 
             content.Children.Add(CreateHelpSection(
                 "Fast mode",
@@ -2614,6 +2729,11 @@ namespace SzMVC
                 "Left Arrow   - Decrease fast speed\n" +
                 "Up Arrow     - Return to normal time\n" +
                 "Down Arrow   - Play or pause"));
+
+            content.Children.Add(CreateHelpSection(
+                "Fast detection selection",
+                "Right Arrow  - Next detection page\n" +
+                "Left Arrow   - Previous detection page"));
 
             var contentBorder = new WpfControls.Border
             {
@@ -2654,10 +2774,19 @@ namespace SzMVC
             dialog.Closed += (_, __) =>
             {
                 if (ReferenceEquals(hotkeyHelpWindow, dialog))
+                {
                     hotkeyHelpWindow = null;
+
+                    if (videoViewModel != null)
+                        videoViewModel.IsHotkeyHelpOpen = false;
+                }
             };
 
             dialog.Show();
+
+            if (videoViewModel != null)
+                videoViewModel.IsHotkeyHelpOpen = true;
+
             dialog.Activate();
         }
 
@@ -3031,7 +3160,7 @@ namespace SzMVC
             header.Children.Add(titlePanel);
 
             WpfControls.Button closeButton = CreateDialogButton(
-                "✕",
+                string.Empty,
                 38,
                 headerBackground,
                 neutralHover,
@@ -3039,6 +3168,21 @@ namespace SzMVC
                 secondaryText,
                 headerBackground);
             closeButton.Height = 32;
+            closeButton.Padding = new Thickness(0);
+            closeButton.Content = new global::System.Windows.Shapes.Path
+            {
+                Width = 14,
+                Height = 14,
+                Data = global::System.Windows.Media.Geometry.Parse("M 1,1 L 13,13 M 13,1 L 1,13"),
+                Stroke = secondaryText,
+                StrokeThickness = 1.75,
+                StrokeStartLineCap = global::System.Windows.Media.PenLineCap.Round,
+                StrokeEndLineCap = global::System.Windows.Media.PenLineCap.Round,
+                HorizontalAlignment = WpfHorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            closeButton.ToolTip = "Close seizure details";
+            global::System.Windows.Automation.AutomationProperties.SetName(closeButton, "Close seizure details");
             closeButton.Margin = new Thickness(0, 0, 14, 0);
             closeButton.IsCancel = true;
             WpfControls.Grid.SetColumn(closeButton, 1);
