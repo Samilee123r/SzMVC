@@ -335,7 +335,7 @@ namespace SzMVC.Models
 
         public void SetScreenChangeDelay(int seconds)
         {
-            int newValue = Math.Max(1, seconds);
+            int newValue = Math.Max(2, seconds);
 
             if (newValue == ScreenChangeDelaySeconds)
                 return;

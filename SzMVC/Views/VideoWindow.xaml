@@ -690,7 +690,6 @@
                                                   SelectedValue="{Binding ScreenChangeDelaySeconds, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                                   SelectedValuePath="Content"
                                                   Style="{StaticResource CompactComboBoxStyle}">
-                                            <ComboBoxItem Content="1"/>
                                             <ComboBoxItem Content="2"/>
                                             <ComboBoxItem Content="3"/>
                                             <ComboBoxItem Content="4"/>

@@ -910,7 +910,7 @@ namespace SzMVC.ViewModels
             get => _screenChangeDelaySeconds;
             set
             {
-                if (SetProperty(ref _screenChangeDelaySeconds, Math.Max(1, value)))
+                if (SetProperty(ref _screenChangeDelaySeconds, Math.Max(2, value)))
                 {
                     _playback.SetScreenChangeDelay(_screenChangeDelaySeconds);
                     ScreenChangeDelayChanged?.Invoke(_screenChangeDelaySeconds);
@@ -2263,7 +2263,7 @@ namespace SzMVC.ViewModels
             {
                 // In fast mode, a shorter pause between screens means faster playback.
                 int oldDelay = ScreenChangeDelaySeconds;
-                int newDelay = Math.Max(1, oldDelay - 1);
+                int newDelay = Math.Max(2, oldDelay - 1);
                 ScreenChangeDelaySeconds = newDelay;
                 CaptureStatus = newDelay == oldDelay
                     ? $"Fast playback is already at maximum speed: one {WindowSecondsSetting}s screen every {newDelay}s."

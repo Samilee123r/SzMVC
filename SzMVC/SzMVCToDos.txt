@@ -3,7 +3,12 @@ forward selected fast det option with page up and down since arrow keys are take
 zoom hot key
 Find way to load videos faster
 find way to make the whole application faster
+seizure capture popup not white in light mode
 
+Bugs:
+Auto zoom doesn't recalibrate after filters are turned on
+auto play saved seizures instead of having to push play
+cant see full note in the saved seizures
 
 
 

@@ -344,7 +344,7 @@ namespace SzMVC.ViewModels
             get => screenChangeDelaySeconds;
             set
             {
-                int newValue = Math.Max(1, value);
+                int newValue = Math.Max(2, value);
 
                 if (SetProperty(ref screenChangeDelaySeconds, newValue))
                     PlaybackSettingsChanged?.Invoke(ScreenChangeDelaySeconds, WindowSecondsSetting);
