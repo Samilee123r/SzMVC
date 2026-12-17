@@ -250,7 +250,7 @@ namespace SzMVC.Views
             windowThread = new Thread(RunWindowThread)
             {
                 IsBackground = true,
-                Name = "SzMVC startup loading screen"
+                Name = "SzPlay startup loading screen"
             };
 
             windowThread.SetApartmentState(ApartmentState.STA);

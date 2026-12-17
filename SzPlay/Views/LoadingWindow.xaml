@@ -226,7 +226,7 @@
                         </Grid>
 
                         <TextBlock Grid.Column="1"
-                                   Text="SEIZURE PLAYBACK"
+                                   Text="SzPlay"
                                    Foreground="{StaticResource PrimaryTextBrush}"
                                    FontFamily="Consolas"
                                    FontSize="12"
@@ -450,7 +450,7 @@
 
                             <TextBlock x:Name="StatusText"
                                        Grid.Column="1"
-                                       Text="Starting seizure playback..."
+                                       Text="Starting SzPlay..."
                                        Foreground="{StaticResource SecondaryTextBrush}"
                                        FontFamily="Consolas"
                                        FontSize="10"

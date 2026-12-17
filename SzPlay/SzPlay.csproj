@@ -4,11 +4,12 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>SzMVC</RootNamespace>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
-	  <AssemblyName>SzProj</AssemblyName>
-	  <Product>SzProj</Product>
-	  <Title>SzProj</Title>
+	  <AssemblyName>SzPlay</AssemblyName>
+	  <Product>SzPlay</Product>
+	  <Title>SzPlay</Title>
 	  <Description>Video-EEG seizure review application</Description>
 	  <Company>University of Utah</Company>
 	  <Version>1.0.3</Version>

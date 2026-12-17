@@ -2052,7 +2052,7 @@ namespace SzMVC.Models
                     }
 
                     throw new InvalidOperationException(
-                        "Another copy of SzMVC is currently saving or deleting seizures " +
+                        "Another copy of SzPlay is currently saving or deleting seizures " +
                         "for this recording. Wait for it to finish, then try again.",
                         ex);
                 }

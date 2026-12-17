@@ -50,7 +50,7 @@ namespace SzMVC
                     return;
 
                 ShowStartupFailure(
-                    "SzMVC could not open this recording.\n\n" +
+                    "SzPlay could not open this recording.\n\n" +
                     startupError.Message);
             }
         }
@@ -239,7 +239,7 @@ namespace SzMVC
             try
             {
                 WpfMessageBox.Show(
-                    "SzMVC encountered an error, but the application will remain open.\n\n" +
+                    "SzPlay encountered an error, but the application will remain open.\n\n" +
                     e.Exception.Message,
                     "Application Error",
                     MessageBoxButton.OK,

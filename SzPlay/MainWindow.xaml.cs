@@ -1304,7 +1304,7 @@ namespace SzMVC
                 global::System.Windows.Media.Brushes.Transparent);
             closeButton.Height = 30;
             closeButton.Padding = new Thickness(0);
-            closeButton.ToolTip = "Close SzMVC";
+            closeButton.ToolTip = "Close SzPlay";
             closeButton.Click += (_, __) => dialog.Close();
             WpfControls.Grid.SetColumn(closeButton, 3);
             headerLayout.Children.Add(closeButton);
